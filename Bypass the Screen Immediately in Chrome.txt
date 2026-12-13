@@ -1,0 +1,4 @@
+Bypass the Screen Immediately in Chrome (No Re-export Needed)
+Click anywhere on the blank background of the Chrome warning page (not inside the address bar), and type these exact letters on your keyboard:
+
+thisisunsafe
