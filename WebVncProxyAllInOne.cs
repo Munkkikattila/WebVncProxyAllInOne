@@ -21,32 +21,129 @@ using System.Windows.Forms;
 class WebVncProxy
 {
     private const int DefaultHttpPort = 443;
-    private const string VncHost = "127.0.0.1";
+    private static string VncHost = "127.0.0.1";
+    private static string CertificatePassword = "webvnc";
     private const int DefaultVncPort = 45919;
 
     // Password protecting both VNC and File Transfer endpoints
     private static string EmbeddedVncPassword;
-    private static string LoadPasswordFromConfig(string exeDir)
+    // WebVncProxyAllInOne.cfg lives next to the EXE. Order and descriptive headings do not matter.
+    // Legacy command-line options remain supported as optional overrides.
+    private sealed class ServerOptions
+    {
+        public string Password;
+        public int HttpsPort = DefaultHttpPort;
+        public int VncPort = DefaultVncPort;
+        public bool EmbeddedVnc = true;
+        public string TargetHost = "127.0.0.1";
+        public string SharedFolder = "SharedFiles";
+        public string CertificateFile = "WebVncCert.pfx";
+        public string CertificatePassword = "webvnc";
+        public int MaxFps = 60;
+        public bool PerformanceDiagnostics = false;
+    }
+
+    private static bool ParseConfigBoolean(string value, string key)
+    {
+        if (string.Equals(value, "true", StringComparison.OrdinalIgnoreCase) || value == "1" ||
+            string.Equals(value, "yes", StringComparison.OrdinalIgnoreCase)) return true;
+        if (string.Equals(value, "false", StringComparison.OrdinalIgnoreCase) || value == "0" ||
+            string.Equals(value, "no", StringComparison.OrdinalIgnoreCase)) return false;
+        throw new IOException(key + " must be true or false.");
+    }
+
+    private static int ParseConfigPort(string value, string key)
+    {
+        int port;
+        if (!int.TryParse(value, out port) || port < 1 || port > 65535)
+            throw new IOException(key + " must be an integer from 1 to 65535.");
+        return port;
+    }
+
+    private static string ExpandConfigPath(string value, string exeDir)
+    {
+        // %downloads% resolves to the current Windows user's real Known Folder.
+        string downloads = GetWindowsDownloadsFolder();
+        if (string.IsNullOrEmpty(downloads))
+            downloads = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+        value = Regex.Replace(value, @"%downloads%", delegate(Match m) { return downloads; }, RegexOptions.IgnoreCase);
+        value = Regex.Replace(value, @"%exedir%", delegate(Match m) { return exeDir; }, RegexOptions.IgnoreCase);
+        value = Environment.ExpandEnvironmentVariables(value);
+        if (!Path.IsPathRooted(value)) value = Path.Combine(exeDir, value);
+        return Path.GetFullPath(value);
+    }
+
+    private static ServerOptions LoadConfig(string exeDir)
     {
         string path = Path.Combine(exeDir, "WebVncProxyAllInOne.cfg");
         if (!File.Exists(path)) throw new IOException("Missing configuration file: " + path);
+        ServerOptions options = new ServerOptions();
+        HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        int lineNumber = 0;
         foreach (string raw in File.ReadAllLines(path, Encoding.UTF8))
         {
+            lineNumber++;
             string line = raw.Trim();
             if (line.Length == 0 || line.StartsWith("#") || line.StartsWith(";")) continue;
             int eq = line.IndexOf('=');
-            if (eq < 0) continue;
-            if (string.Equals(line.Substring(0, eq).Trim(), "Password", StringComparison.OrdinalIgnoreCase))
+            if (eq < 0) continue;  // Standalone section heading, e.g. "VNC server".
+            if (eq == 0) throw new IOException("Missing key at line " + lineNumber + ".");
+            string key = line.Substring(0, eq).Trim();
+            string value = line.Substring(eq + 1).Trim();
+            if (key.Length == 0) throw new IOException("Missing key at line " + lineNumber + ".");
+            if (!seen.Add(key)) throw new IOException("Duplicate active configuration key '" + key + "' at line " + lineNumber + ".");
+            switch (key.ToLowerInvariant())
             {
-                string password = line.Substring(eq + 1).Trim();
-                if (password.Length < 1 || password.Length > 8)
-                    throw new IOException("Password in WebVncProxyAllInOne.cfg must be 1-8 characters (VNC authentication limit).");
-                foreach (char c in password) if (c < 32 || c > 126)
-                    throw new IOException("Password must contain printable ASCII characters only.");
-                return password;
+                case "password": options.Password = value; break;
+                case "maxfps":
+                    int fps;
+                    if (!int.TryParse(value, out fps) || fps < 1 || fps > 60)
+                        throw new IOException("MaxFps must be between 1 and 60.");
+                    options.MaxFps = fps;
+                    break;
+                case "performancediagnostics": options.PerformanceDiagnostics = ParseConfigBoolean(value, key); break;
+                case "httpsport": options.HttpsPort = ParseConfigPort(value, key); break;
+                case "vncport": options.VncPort = ParseConfigPort(value, key); break;
+                case "vnchost":
+                    if (string.IsNullOrWhiteSpace(value) || value.IndexOfAny(new[] { '/', '\\', ' ', '\t' }) >= 0 || value == "0.0.0.0" || value == "::")
+                        throw new IOException("VncHost must name a reachable VNC server, e.g. 127.0.0.1.");
+                    options.TargetHost = value;
+                    break;
+                case "vncmode":
+                    if (string.Equals(value, "Embedded", StringComparison.OrdinalIgnoreCase)) options.EmbeddedVnc = true;
+                    else if (string.Equals(value, "External", StringComparison.OrdinalIgnoreCase)) options.EmbeddedVnc = false;
+                    else throw new IOException("VncMode must be Embedded or External.");
+                    break;
+                case "novnc": options.EmbeddedVnc = !ParseConfigBoolean(value, key); break;
+                case "sharedfolder":
+                    if (value.Length == 0) throw new IOException("SharedFolder cannot be empty.");
+                    options.SharedFolder = value;
+                    break;
+                case "certificatefile":
+                    if (value.Length == 0) throw new IOException("CertificateFile cannot be empty.");
+                    options.CertificateFile = value;
+                    break;
+                case "certificatepassword":
+                    if (value.Length == 0) throw new IOException("CertificatePassword cannot be empty.");
+                    options.CertificatePassword = value;
+                    break;
+                default: throw new IOException("Unrecognized configuration key '" + key + "' on line " + lineNumber + ".");
             }
         }
-        throw new IOException("Missing Password= entry in WebVncProxyAllInOne.cfg");
+        if (options.Password == null || options.Password.Length < 1 || options.Password.Length > 8)
+            throw new IOException("Password in WebVncProxyAllInOne.cfg must be 1-8 characters (VNC authentication limit).");
+        foreach (char c in options.Password) if (c < 32 || c > 126)
+            throw new IOException("Password must contain printable ASCII characters only.");
+        if (seen.Contains("VncMode") && seen.Contains("NoVnc"))
+            throw new IOException("Specify only VncMode or NoVnc, not both.");
+        // Absent VncPort follows selected mode. An explicit value is never silently replaced.
+        if (!seen.Contains("VncPort") && !options.EmbeddedVnc) options.VncPort = 5900;
+        if (options.EmbeddedVnc && !string.Equals(options.TargetHost, "127.0.0.1", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(options.TargetHost, "localhost", StringComparison.OrdinalIgnoreCase) && options.TargetHost != "::1")
+            throw new IOException("Embedded VNC runs locally. Set VncHost=127.0.0.1 or use VncMode=External.");
+        options.SharedFolder = ExpandConfigPath(options.SharedFolder, exeDir);
+        options.CertificateFile = ExpandConfigPath(options.CertificateFile, exeDir);
+        return options;
     }
 
     private static string SharedDirPath;
@@ -55,6 +152,8 @@ class WebVncProxy
     private static int ActiveHttpPort;
     private static int ActiveVncPort;
     private static bool StartEmbeddedVnc;
+    private static int ConfiguredMaxFps = 60;
+    private static bool PerfDiagnostics;
     private static TrayAppContext TrayContext;
 
     private static readonly Guid FolderIdDownloads = new Guid("374DE290-123F-4565-9164-39C4925E467B");
@@ -71,7 +170,7 @@ class WebVncProxy
         try
         {
             IntPtr outPath;
-            int hr = SHGetKnownFolderPath(FolderIdDownloads, 0x00000400, IntPtr.Zero, out outPath);
+            int hr = SHGetKnownFolderPath(FolderIdDownloads, 0, IntPtr.Zero, out outPath);
             if (hr == 0 && outPath != IntPtr.Zero)
             {
                 try { return Marshal.PtrToStringUni(outPath); }
@@ -80,33 +179,6 @@ class WebVncProxy
         }
         catch { }
         return null;
-    }
-
-    private static string ResolveSharedFolder(string[] args, string exeDir)
-    {
-        string defaultDir = Path.Combine(exeDir, "SharedFiles");
-        if (args == null) return defaultDir;
-
-        for (int i = 0; i < args.Length; i++)
-        {
-            string a = args[i];
-            if (string.Equals(a, "--downloads", StringComparison.OrdinalIgnoreCase))
-            {
-                return GetWindowsDownloadsFolder() ??
-                       Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
-            }
-            if (string.Equals(a, "--shared-dir", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
-            {
-                return Environment.ExpandEnvironmentVariables(args[++i].Trim('"'));
-            }
-            if (a.StartsWith("--shared-dir=", StringComparison.OrdinalIgnoreCase))
-            {
-                string val = a.Substring("--shared-dir=".Length).Trim('"');
-                if (!string.IsNullOrWhiteSpace(val))
-                    return Environment.ExpandEnvironmentVariables(val);
-            }
-        }
-        return defaultDir;
     }
 
     private struct AuthFailInfo
@@ -191,57 +263,71 @@ class WebVncProxy
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
 
-        int httpPort = DefaultHttpPort;
-        int vncPort = DefaultVncPort;
-        bool startEmbedded = true;
+        string exeDir = AppDomain.CurrentDomain.BaseDirectory;
+        ServerOptions settings;
+        try { settings = LoadConfig(exeDir); }
+        catch (Exception ex)
+        {
+            MessageBox.Show(ex.Message + "\n\nCheck WebVncProxyAllInOne.cfg beside the EXE.",
+                "WebVNC configuration error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return;
+        }
 
+        // CFG is authoritative unless an old launch option explicitly overrides it.
+        int httpPort = settings.HttpsPort;
+        int vncPort = settings.VncPort;
+        bool startEmbedded = settings.EmbeddedVnc;
+        string sharedFolder = settings.SharedFolder;
         int posArg = 0;
         for (int i = 0; i < args.Length; i++)
         {
             string a = args[i];
-            if (string.Equals(a, "--no-vnc", StringComparison.OrdinalIgnoreCase))
-            {
-                startEmbedded = false;
-            }
+            if (string.Equals(a, "--no-vnc", StringComparison.OrdinalIgnoreCase)) startEmbedded = false;
             else if (string.Equals(a, "--downloads", StringComparison.OrdinalIgnoreCase))
-            {
-                // Handled by ResolveSharedFolder
-            }
+                sharedFolder = ExpandConfigPath("%downloads%", exeDir);
             else if (string.Equals(a, "--shared-dir", StringComparison.OrdinalIgnoreCase))
             {
-                i++;
+                if (i + 1 == args.Length) { MessageBox.Show("Missing value after --shared-dir"); return; }
+                sharedFolder = ExpandConfigPath(args[++i].Trim('"'), exeDir);
             }
             else if (a.StartsWith("--shared-dir=", StringComparison.OrdinalIgnoreCase))
-            {
-                // Handled by ResolveSharedFolder
-            }
+                sharedFolder = ExpandConfigPath(a.Substring("--shared-dir=".Length).Trim('"'), exeDir);
             else
             {
                 int parsed;
-                if (int.TryParse(a, out parsed))
+                if (!int.TryParse(a, out parsed) || parsed < 1 || parsed > 65535 || posArg >= 2)
                 {
-                    if (posArg == 0) httpPort = parsed;
-                    else if (posArg == 1) vncPort = parsed;
-                    posArg++;
+                    MessageBox.Show("Unrecognized or invalid command-line argument: " + a, "WebVNC configuration error");
+                    return;
                 }
+                if (posArg == 0) httpPort = parsed;
+                else vncPort = parsed;
+                posArg++;
             }
         }
-
+        // --no-vnc only changes mode; supply 5900 via VncPort or legacy second argument.
+        if (startEmbedded && settings.TargetHost != "127.0.0.1" && settings.TargetHost != "localhost" && settings.TargetHost != "::1")
+        {
+            MessageBox.Show("Embedded VNC requires local VncHost.", "WebVNC configuration error");
+            return;
+        }
+        EmbeddedVncPassword = settings.Password;
+        ConfiguredMaxFps = settings.MaxFps;
+        PerfDiagnostics = settings.PerformanceDiagnostics;
+        CertificatePassword = settings.CertificatePassword;
+        VncHost = settings.TargetHost;
         ActiveHttpPort = httpPort;
         ActiveVncPort = vncPort;
         StartEmbeddedVnc = startEmbedded;
-
-        string exeDir = AppDomain.CurrentDomain.BaseDirectory;
-        try { EmbeddedVncPassword = LoadPasswordFromConfig(exeDir); }
+        SharedDirPath = sharedFolder;
+        CertPfxPath = settings.CertificateFile;
+        try { Directory.CreateDirectory(SharedDirPath); }
         catch (Exception ex)
         {
-            MessageBox.Show(ex.Message + "\n\nCreate WebVncProxyAllInOne.cfg beside the EXE with a Password= entry.",
+            MessageBox.Show("Cannot access SharedFolder '" + SharedDirPath + "':\n" + ex.Message,
                 "WebVNC configuration error", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return;
         }
-        SharedDirPath = ResolveSharedFolder(args, exeDir);
-        CertPfxPath = Path.Combine(exeDir, "WebVncCert.pfx");
-        try { Directory.CreateDirectory(SharedDirPath); } catch { }
 
         TrayContext = new TrayAppContext();
 
@@ -273,7 +359,7 @@ class WebVncProxy
         {
             MessageBox.Show(
                 "Failed to bind HTTPS port " + httpPort + ":\n" + ex.Message +
-                "\n\nTip: Run as Administrator for port 443, or pass a custom port:\nWebVncProxyAllInOne.exe 8443 5900 --no-vnc",
+                "\n\nChoose an available HttpsPort in WebVncProxyAllInOne.cfg or check permissions.",
                 "WebVNC Proxy",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Error);
@@ -284,8 +370,11 @@ class WebVncProxy
         Log("All-in-One HTTPS HTML5 VNC Server & Proxy started.");
         Log("  HTTPS URL   : " + GetLanUrl());
         Log("  VNC Target  : " + VncHost + ":" + vncPort + (startEmbedded ? " (embedded)" : " (external --no-vnc)"));
+        Log("  Config File : " + Path.Combine(exeDir, "WebVncProxyAllInOne.cfg"));
         Log("  SharedFiles : " + SharedDirPath);
         Log("  Cert File   : " + CertPfxPath);
+        Log("  Max FPS     : " + ConfiguredMaxFps + " (embedded capture; browser refresh remains display-limited)");
+        Log("  Performance : " + (PerfDiagnostics ? "logging every 10s per embedded client" : "logging off"));
         Log("  Elevated    : " + (isAdmin ? "Yes (Task Manager & admin windows supported)" : "No (use 'Restart as Administrator' in tray for Task Manager)"));
 
         Thread acceptThread = new Thread(delegate()
@@ -392,7 +481,7 @@ class WebVncProxy
 
     static X509Certificate2 LoadOrCreateSelfSignedCert(string pfxPath, string ipStr)
     {
-        const string certPass = "webvnc";
+        string certPass = CertificatePassword;
         try
         {
             if (!File.Exists(pfxPath))
@@ -409,7 +498,7 @@ class WebVncProxy
                     "-TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.1', ('2.5.29.17={text}IPAddress=' + $ip + '&DNS=localhost')) " +
                     "-CertStoreLocation 'Cert:\\CurrentUser\\My' " +
                     "-NotAfter (Get-Date).AddYears(5); " +
-                    "$pwd = ConvertTo-SecureString '" + certPass + "' -AsPlainText -Force; " +
+                    "$pwd = ConvertTo-SecureString '" + certPass.Replace("'", "''") + "' -AsPlainText -Force; " +
                     "Export-PfxCertificate -Cert $cert -FilePath '" + pfxPath.Replace("'", "''") + "' -Password $pwd | Out-Null; " +
                     "Remove-Item -Path ('Cert:\\CurrentUser\\My\\' + $cert.Thumbprint) -Force";
 
@@ -485,16 +574,10 @@ class WebVncProxy
 
     private static string BuildArgumentsString()
     {
-        List<string> argList = new List<string>();
-        if (ActiveHttpPort != DefaultHttpPort || ActiveVncPort != DefaultVncPort)
-        {
-            argList.Add(ActiveHttpPort.ToString());
-            if (ActiveVncPort != DefaultVncPort)
-                argList.Add(ActiveVncPort.ToString());
-        }
-        if (!StartEmbeddedVnc)
-            argList.Add("--no-vnc");
-        return string.Join(" ", argList.ToArray());
+        // Reload CFG on restart. Preserve only explicit command-line overrides.
+        List<string> quoted = new List<string>();
+        foreach (string a in OriginalStartupArguments) quoted.Add(QuoteWindowsArgument(a));
+        return string.Join(" ", quoted.ToArray());
     }
 
     class TrayAppContext : ApplicationContext
@@ -1322,6 +1405,16 @@ class WebVncProxy
                             Log(session + "VNC EOF");
                             break;
                         }
+                        // Collect immediately available TCP data without waiting for
+                        // another packet. One WebSocket/TLS record can carry a whole
+                        // RFB update even when TCP split it into smaller reads.
+                        while (read < buffer.Length && vncClient.Available > 0)
+                        {
+                            int n = vncStream.Read(buffer, read,
+                                Math.Min(buffer.Length - read, vncClient.Available));
+                            if (n <= 0) break;
+                            read += n;
+                        }
                         lock (wsWriteLock)
                         {
                             if (alive) { SendWebSocketFrame(wsStream, 0x2, buffer, read); Interlocked.Add(ref vncToWsBytes, read); }
@@ -1556,6 +1649,8 @@ class WebVncProxy
         }
     }
 
+    [ThreadStatic] private static byte[] WebSocketWriteScratch;
+
     static void SendWebSocketFrame(Stream stream, int opcode, byte[] payload, int len)
     {
         byte[] header;
@@ -1585,8 +1680,23 @@ class WebVncProxy
                 l >>= 8;
             }
         }
-        stream.Write(header, 0, header.Length);
-        if (len > 0) stream.Write(payload, 0, len);
+        // Small and typical framebuffer fragments go out as one TLS write;
+        // reuse storage on each writer thread instead of allocating per packet.
+        // Large clipboard/file payloads avoid an extra giant copy.
+        int total = header.Length + len;
+        if (total <= 262154)
+        {
+            if (WebSocketWriteScratch == null || WebSocketWriteScratch.Length < total)
+                WebSocketWriteScratch = new byte[Math.Max(32768, total)];
+            Buffer.BlockCopy(header, 0, WebSocketWriteScratch, 0, header.Length);
+            if (len > 0) Buffer.BlockCopy(payload, 0, WebSocketWriteScratch, header.Length, len);
+            stream.Write(WebSocketWriteScratch, 0, total);
+        }
+        else
+        {
+            stream.Write(header, 0, header.Length);
+            if (len > 0) stream.Write(payload, 0, len);
+        }
     }
 
     static bool ReadExact(Stream stream, byte[] buf, int offset, int count)
@@ -1611,7 +1721,7 @@ private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
 private const uint KEYEVENTF_KEYUP = 0x0002;
 private const uint KEYEVENTF_UNICODE = 0x0004;
 
-        private const int MinFrameIntervalMs = 25;
+        private static int MinFrameIntervalMs { get { return Math.Max(1, 1000 / ConfiguredMaxFps); } }
 
 private static bool IsExtendedVirtualKey(byte vk)
 {
@@ -1741,10 +1851,170 @@ private static bool IsExtendedVirtualKey(byte vk)
                 _pixelsPtr = IntPtr.Zero;
             }
 
+            public void Invalidate()
+            {
+                ReleaseResources();
+            }
+
             public void Dispose()
             {
                 ReleaseResources();
             }
+        }
+
+        // Operates exclusively on the VNC client capture thread. That thread
+        // creates no windows/hooks (SetThreadDesktop cannot move such threads).
+        // Opening Winlogon is subject to Windows desktop ACLs; elevation alone
+        // does not guarantee that this call succeeds.
+        private sealed class InputDesktopMonitor : IDisposable
+        {
+            private readonly IntPtr _initialDesktop = GetThreadDesktop(GetCurrentThreadId());
+            private IntPtr _assignedHandle = IntPtr.Zero;
+            private string _assignedName = null;
+            private string _lastStatus = null;
+            private int _lastStatusTick;
+
+            private void Status(string tag, string status)
+            {
+                int now = Environment.TickCount;
+                if (status != _lastStatus || unchecked((uint)(now - _lastStatusTick)) >= 30000u)
+                {
+                    _lastStatus = status;
+                    _lastStatusTick = now;
+                    Log(tag + status);
+                }
+            }
+
+            public void CaptureFailed(string tag)
+            {
+                Status(tag, "Cannot capture active desktop (GDI capture failed); showing unavailable screen");
+            }
+
+            public bool Prepare(DibSectionCapturer capturer, string tag, out bool changed)
+            {
+                changed = false;
+                // Only request rights required to read and attach to the
+                // desktop, not access to the whole window station or system.
+                IntPtr input = OpenInputDesktop(0, false,
+                    DESKTOP_READOBJECTS | DESKTOP_CREATEWINDOW | DESKTOP_WRITEOBJECTS);
+                if (input == IntPtr.Zero)
+                {
+                    Status(tag, "Cannot open active input desktop (Win32 " + Marshal.GetLastWin32Error() + "); showing unavailable screen");
+                    return false;
+                }
+
+                bool retain = false;
+                try
+                {
+                    string name = DesktopName(input);
+                    if (name == null)
+                    {
+                        Status(tag, "Cannot identify active input desktop (Win32 " + Marshal.GetLastWin32Error() + ")");
+                        return false;
+                    }
+                    if (_assignedName == name)
+                    {
+                        _lastStatus = null;
+                        return true;
+                    }
+
+                    // All screen DCs and DIBs are desktop-specific. Release
+                    // them BEFORE switching, then build fresh ones afterward.
+                    capturer.Invalidate();
+                    IntPtr threadDesktop = GetThreadDesktop(GetCurrentThreadId());
+                    string threadName = threadDesktop != IntPtr.Zero ? DesktopName(threadDesktop) : null;
+                    if (!string.Equals(threadName, name, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!SetThreadDesktop(input))
+                        {
+                            Status(tag, "Cannot attach capture thread to input desktop '" + name +
+                                "' (Win32 " + Marshal.GetLastWin32Error() + "); showing unavailable screen");
+                            return false;
+                        }
+                    }
+                    // The previously assigned handle is not closed until the
+                    // thread no longer uses it. CloseDesktop may reject closing
+                    // a handle attached to this thread; the OS closes the final
+                    // assigned handle on thread exit.
+                    if (_assignedHandle != IntPtr.Zero && _assignedHandle != input)
+                        CloseDesktop(_assignedHandle);
+                    _assignedHandle = input;
+                    _assignedName = name;
+                    retain = true;
+                    changed = true;
+                    _lastStatus = null;
+                    Log(tag + "Capture desktop now '" + name + "'");
+                    return true;
+                }
+                finally
+                {
+                    if (!retain) CloseDesktop(input);
+                }
+            }
+
+            public void Dispose()
+            {
+                // Restore the thread's original desktop before releasing the
+                // last OpenInputDesktop handle. Never switch the process or
+                // manipulate system desktop ACLs.
+                if (_initialDesktop != IntPtr.Zero)
+                    SetThreadDesktop(_initialDesktop);
+                if (_assignedHandle != IntPtr.Zero)
+                {
+                    CloseDesktop(_assignedHandle);
+                    _assignedHandle = IntPtr.Zero;
+                }
+            }
+
+            private static string DesktopName(IntPtr handle)
+            {
+                StringBuilder name = new StringBuilder(256);
+                uint required;
+                return GetUserObjectInformation(handle, UOI_NAME, name,
+                    (uint)(name.Capacity * 2), out required) ? name.ToString() : null;
+            }
+        }
+
+        // Used if Windows refuses access to the UAC desktop. A connected
+        // browser receives a clear status screen, never a stale Default desktop
+        // image or a broken RFB handshake. No security restrictions are bypassed.
+        private static byte[] MakeUnavailableScreen(int w, int h)
+        {
+            using (Bitmap bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb))
+            {
+                using (Graphics g = Graphics.FromImage(bmp))
+                using (Brush title = new SolidBrush(Color.White))
+                using (Brush detail = new SolidBrush(Color.LightGray))
+                using (Font large = new Font("Segoe UI", 19, FontStyle.Bold))
+                using (Font small = new Font("Segoe UI", 12))
+                {
+                    g.Clear(Color.FromArgb(28, 32, 42));
+                    g.DrawString("Windows secure desktop / UAC", large, title,
+                        new RectangleF(20, 25, Math.Max(1, w - 40), 80));
+                    g.DrawString("Screen capture is unavailable with current Windows permissions.\n" +
+                        "Approve or cancel the prompt locally or through your backup remote tool.\n" +
+                        "WebVNC remains connected and will recover automatically.",
+                        small, detail, new RectangleF(20, 120, Math.Max(1, w - 40), Math.Max(1, h - 135)));
+                }
+                Rectangle rect = new Rectangle(0, 0, w, h);
+                BitmapData data = bmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+                try
+                {
+                    byte[] result = new byte[w * h * 4];
+                    for (int y = 0; y < h; y++)
+                        Marshal.Copy(IntPtr.Add(data.Scan0, y * data.Stride), result, y * w * 4, w * 4);
+                    return result;
+                }
+                finally { bmp.UnlockBits(data); }
+            }
+        }
+
+        private struct RemoteInputEvent
+        {
+            public bool IsKey;
+            public bool KeyDown;
+            public uint Keysym;
+            public int Mask, X, Y;
         }
 
         private static ImageCodecInfo GetJpegCodec()
@@ -1765,7 +2035,10 @@ private static bool IsExtendedVirtualKey(byte vk)
             string proxyIp = GetClientIpKey(client.Client.RemoteEndPoint);
             using (client)
             using (DibSectionCapturer capturer = new DibSectionCapturer())
+            using (InputDesktopMonitor desktop = new InputDesktopMonitor())
             {
+                bool desktopChanged;
+                bool available = desktop.Prepare(capturer, authTag, out desktopChanged);
                 NetworkStream stream = client.GetStream();
                 stream.ReadTimeout = 15000;
 
@@ -1843,9 +2116,14 @@ private static bool IsExtendedVirtualKey(byte vk)
                     int sharedFlag = stream.ReadByte();
                     if (sharedFlag < 0) return;
 
-                    if (!capturer.CaptureToDib()) return;
-                    width = capturer.Width;
-                    height = capturer.Height;
+                    // The RFB handshake must complete even during a UAC
+                    // prompt. Do not drop the client when BitBlt is denied.
+                    available = desktop.Prepare(capturer, authTag, out desktopChanged);
+                    if (available) available = capturer.CaptureToDib();
+                    width = available ? capturer.Width : GetSystemMetrics(SM_CXSCREEN);
+                    height = available ? capturer.Height : GetSystemMetrics(SM_CYSCREEN);
+                    if (width <= 0) width = 800;
+                    if (height <= 0) height = 600;
 
                     string desktopName = Environment.MachineName + " Screen";
                     byte[] nameBytes = Encoding.UTF8.GetBytes(desktopName);
@@ -1886,9 +2164,12 @@ private static bool IsExtendedVirtualKey(byte vk)
                 bool clientUse16Bit = true;
                 int clientRedShift = 11;
                 bool clientSupportsTight = false;
+                bool clientSupportsRre = false;
                 long jpegQuality = 75L;
                 bool running = true;
                 int prevButtonMask = 0;
+                Queue<RemoteInputEvent> inputQueue = new Queue<RemoteInputEvent>();
+                int inputAvailable = available ? 1 : 0;
 
                 Thread readerThread = new Thread(delegate()
                 {
@@ -1921,11 +2202,13 @@ private static bool IsExtendedVirtualKey(byte vk)
                                     byte[] encBuf = new byte[numEnc * 4];
                                     if (!ReadExact(stream, encBuf, 0, encBuf.Length)) break;
                                     bool hasTight = false;
+                                    bool hasRre = false;
                                     long q = jpegQuality;
                                     for (int i = 0; i < numEnc; i++)
                                     {
                                         int enc = (int)ReadU32BE(encBuf, i * 4);
                                         if (enc == 7) hasTight = true;
+                                        if (enc == 2) hasRre = true;
                                         if (enc >= -32 && enc <= -23)
                                         {
                                             int level = enc - (-32);
@@ -1935,6 +2218,7 @@ private static bool IsExtendedVirtualKey(byte vk)
                                     lock (stateLock)
                                     {
                                         clientSupportsTight = hasTight;
+                                        clientSupportsRre = hasRre;
                                         jpegQuality = q;
                                     }
                                 }
@@ -1956,7 +2240,14 @@ private static bool IsExtendedVirtualKey(byte vk)
                                 if (!ReadExact(stream, ev, 0, 7)) break;
                                 bool down = ev[0] != 0;
                                 uint keysym = ReadU32BE(ev, 3);
-                                InjectKey(keysym, down);
+                                // Do not send blind input while the capture
+                                // thread has no access to the active desktop.
+                                if (Interlocked.CompareExchange(ref inputAvailable, 0, 0) != 0)
+                                {
+                                    lock (stateLock)
+                                        if (inputQueue.Count < 256)
+                                            inputQueue.Enqueue(new RemoteInputEvent { IsKey = true, KeyDown = down, Keysym = keysym });
+                                }
                             }
                             else if (msgType == 5)
                             {
@@ -1965,7 +2256,12 @@ private static bool IsExtendedVirtualKey(byte vk)
                                 int mask = ev[0];
                                 int x = (ev[1] << 8) | ev[2];
                                 int y = (ev[3] << 8) | ev[4];
-                                InjectPointer(x, y, mask, ref prevButtonMask, width, height);
+                                if (Interlocked.CompareExchange(ref inputAvailable, 0, 0) != 0)
+                                {
+                                    lock (stateLock)
+                                        if (inputQueue.Count < 256)
+                                            inputQueue.Enqueue(new RemoteInputEvent { Mask = mask, X = x, Y = y });
+                                }
                             }
                             else if (msgType == 6)
                             {
@@ -1984,9 +2280,6 @@ private static bool IsExtendedVirtualKey(byte vk)
                     finally
                     {
                         running = false;
-                        ReleaseKey(0x10);
-                        ReleaseKey(0x11);
-                        ReleaseKey(0x12);
                         try { stream.Close(); } catch { }
                     }
                 });
@@ -1998,14 +2291,67 @@ private static bool IsExtendedVirtualKey(byte vk)
                 ImageCodecInfo jpegCodec = GetJpegCodec();
                 MemoryStream jpegMs = new MemoryStream(262144);
                 int lastSendTick = Environment.TickCount - MinFrameIntervalMs;
+                byte[] unavailableScreen = null;
+                int unavailableW = 0, unavailableH = 0;
+                bool lastFrameWasAvailable = available;
+                bool refreshAfterDesktopSwitch = false;
+                int lastDesktopPollTick = Environment.TickCount - 100;
+                int unchangedSleepMs = 5;
+                long diagFrames = 0, diagBytes = 0, diagCaptureMs = 0, diagEncodeMs = 0, diagSendMs = 0;
+                int diagLastTick = Environment.TickCount;
 
                 while (running)
                 {
+                    // Detect desktop changes even when a client has not asked
+                    // for a new frame; gate input before dispatching it. A
+                    // failed OpenInputDesktop never permits blind input.
+                    int now = Environment.TickCount;
+                    if (unchecked((uint)(now - lastDesktopPollTick)) >= 100u)
+                    {
+                        lastDesktopPollTick = now;
+                        bool changedNow;
+                        bool canAccess = desktop.Prepare(capturer, authTag, out changedNow);
+                        if (changedNow) refreshAfterDesktopSwitch = true;
+                        // A newly attached desktop is not input-ready until
+                        // a capture actually succeeds on that desktop.
+                        Interlocked.Exchange(ref inputAvailable,
+                            canAccess && !changedNow && lastFrameWasAvailable ? 1 : 0);
+                        if (!canAccess)
+                        {
+                            lock (stateLock) inputQueue.Clear();
+                            prevButtonMask = 0;
+                        }
+                    }
+                    // All input is injected on the same thread as screen
+                    // capture, after it attaches to the active desktop. The
+                    // socket reader never injects from its Default desktop.
+                    if (Interlocked.CompareExchange(ref inputAvailable, 0, 0) != 0)
+                    {
+                        RemoteInputEvent[] commands;
+                        lock (stateLock)
+                        {
+                            commands = inputQueue.ToArray();
+                            inputQueue.Clear();
+                        }
+                        for (int i = 0; i < commands.Length; i++)
+                        {
+                            RemoteInputEvent cmd = commands[i];
+                            if (cmd.IsKey) InjectKey(cmd.Keysym, cmd.KeyDown);
+                            else InjectPointer(cmd.X, cmd.Y, cmd.Mask, ref prevButtonMask, width, height);
+                        }
+                    }
+                    else
+                    {
+                        lock (stateLock) inputQueue.Clear();
+                        prevButtonMask = 0;
+                    }
+
                     bool sendNow = false;
                     bool inc = true;
                     bool use16 = true;
                     int rShift = 11;
                     bool useTight = false;
+                    bool useRre = false;
                     long qLevel = 75L;
 
                     lock (stateLock)
@@ -2017,6 +2363,7 @@ private static bool IsExtendedVirtualKey(byte vk)
                             use16 = clientUse16Bit;
                             rShift = clientRedShift;
                             useTight = clientSupportsTight && (jpegCodec != null);
+                            useRre = clientSupportsRre;
                             qLevel = jpegQuality;
                             pendingUpdate = false;
                             incrementalReq = true;
@@ -2035,40 +2382,66 @@ private static bool IsExtendedVirtualKey(byte vk)
                         Thread.Sleep(MinFrameIntervalMs - elapsed);
                     }
 
-                    if (!capturer.CaptureToDib())
+                    Stopwatch perfTimer = PerfDiagnostics ? Stopwatch.StartNew() : null;
+                    available = desktop.Prepare(capturer, authTag, out desktopChanged);
+                    if (desktopChanged) refreshAfterDesktopSwitch = true;
+                    if (available && !capturer.CaptureToDib())
                     {
-                        Thread.Sleep(10);
-                        continue;
+                        available = false;
+                        capturer.Invalidate();
+                        desktop.CaptureFailed(authTag);
+                    }
+                    Interlocked.Exchange(ref inputAvailable, available ? 1 : 0);
+                    if (!available)
+                    {
+                        lock (stateLock) inputQueue.Clear();
+                        prevButtonMask = 0;
                     }
 
-                    int curW = capturer.Width;
-                    int curH = capturer.Height;
+                    int curW = available ? capturer.Width : width;
+                    int curH = available ? capturer.Height : height;
                     int totalBytes = curW * curH * 4;
-                    if (curW != width || curH != height || prevFrame == null || prevFrame.Length != totalBytes)
+                    if (curW != width || curH != height || refreshAfterDesktopSwitch ||
+                        lastFrameWasAvailable != available || prevFrame == null || prevFrame.Length != totalBytes)
                     {
                         width = curW;
                         height = curH;
                         prevFrame = new byte[totalBytes];
                         inc = false;
                     }
+                    lastFrameWasAvailable = available;
+                    refreshAfterDesktopSwitch = false;
+                    if (perfTimer != null) { diagCaptureMs += perfTimer.ElapsedMilliseconds; perfTimer.Restart(); }
+                    int packetLen;
+                    if (available)
+                    {
+                        packetLen = EncodeHybrid2DFrame(
+                            capturer.PixelsPtr, prevFrame, inc, width, height,
+                            use16, rShift == 0, useTight, jpegCodec, qLevel, jpegMs, useRre, ref outPacket);
+                    }
+                    else
+                    {
+                        if (unavailableScreen == null || unavailableW != width || unavailableH != height)
+                        {
+                            unavailableScreen = MakeUnavailableScreen(width, height);
+                            unavailableW = width;
+                            unavailableH = height;
+                        }
+                        fixed (byte* fallback = unavailableScreen)
+                        {
+                            packetLen = EncodeHybrid2DFrame(
+                                (IntPtr)fallback, prevFrame, inc, width, height,
+                                use16, rShift == 0, false, jpegCodec, qLevel, jpegMs, useRre, ref outPacket);
+                        }
+                    }
 
-                    int packetLen = EncodeHybrid2DFrame(
-                        capturer.PixelsPtr,
-                        prevFrame,
-                        inc,
-                        width,
-                        height,
-                        use16,
-                        rShift == 0,
-                        useTight,
-                        jpegCodec,
-                        qLevel,
-                        jpegMs,
-                        ref outPacket);
-
+                    if (perfTimer != null) { diagEncodeMs += perfTimer.ElapsedMilliseconds; perfTimer.Restart(); }
                     if (packetLen == 0)
                     {
-                        Thread.Sleep(5);
+                        // Unchanged desktops need not be captured hundreds of times
+                        // per second. Short sleeps after activity preserve responsiveness.
+                        Thread.Sleep(unchangedSleepMs);
+                        unchangedSleepMs = Math.Min(40, unchangedSleepMs + 5);
                         lock (stateLock)
                         {
                             pendingUpdate = true;
@@ -2076,15 +2449,40 @@ private static bool IsExtendedVirtualKey(byte vk)
                         continue;
                     }
 
+                    unchangedSleepMs = 5;
                     try
                     {
                         stream.Write(outPacket, 0, packetLen);
                         lastSendTick = Environment.TickCount;
+                        if (perfTimer != null)
+                        {
+                            diagFrames++; diagBytes += packetLen;
+                            diagSendMs += perfTimer.ElapsedMilliseconds;
+                            int diagElapsed = unchecked(Environment.TickCount - diagLastTick);
+                            if (diagElapsed >= 10000)
+                            {
+                                Log(authTag + "Perf " + (diagFrames * 1000.0 / diagElapsed).ToString("F1") +
+                                    " updates/s; " + (diagBytes / 1024.0 / 1024.0 * 1000.0 / diagElapsed).ToString("F2") +
+                                    " MiB/s; capture=" + (diagCaptureMs / (double)Math.Max(1, diagFrames)).ToString("F1") +
+                                    "ms; compare+encode=" + (diagEncodeMs / (double)Math.Max(1, diagFrames)).ToString("F1") +
+                                    "ms; write=" + (diagSendMs / (double)Math.Max(1, diagFrames)).ToString("F1") + "ms");
+                                diagLastTick = Environment.TickCount;
+                                diagFrames = diagBytes = diagCaptureMs = diagEncodeMs = diagSendMs = 0;
+                            }
+                        }
                     }
                     catch
                     {
                         break;
                     }
+                }
+                // Release modifier keys from the thread attached to the active
+                // desktop, rather than the socket reader's original desktop.
+                if (Interlocked.CompareExchange(ref inputAvailable, 0, 0) != 0)
+                {
+                    ReleaseKey(0x10);
+                    ReleaseKey(0x11);
+                    ReleaseKey(0x12);
                 }
             }
         }
@@ -2106,11 +2504,12 @@ private static bool IsExtendedVirtualKey(byte vk)
             ImageCodecInfo jpegCodec,
             long jpegQuality,
             MemoryStream jpegMs,
+            bool useRre,
             ref byte[] packet)
         {
             int stride = w * 4;
             int dstPixBytes = use16Bit ? 2 : 4;
-            int maxNeeded = 64 + (h * w * dstPixBytes);
+            int maxNeeded = 4096 + (h * w * dstPixBytes);
             if (packet == null || packet.Length < maxNeeded)
                 packet = new byte[maxNeeded];
 
@@ -2126,49 +2525,65 @@ private static bool IsExtendedVirtualKey(byte vk)
                 }
                 else
                 {
-                    const int bandHeight = 16;
-                    DirtyBox curBox = new DirtyBox { X1 = -1 };
-
-                    for (int y0 = 0; y0 < h; y0 += bandHeight)
+                    // Tile change map: avoid merging disjoint windows/regions into
+                    // giant full-width rectangles. Each tile contains 64x32 pixels;
+                    // compare native BGRA bytes and refresh previous-frame storage
+                    // only for changed tiles. A run of adjacent dirty tiles makes
+                    // one rectangle; same-column runs stack vertically.
+                    const int tileW = 64, tileH = 32;
+                    int cols = (w + tileW - 1) / tileW;
+                    int rows = (h + tileH - 1) / tileH;
+                    int[] priorRuns = new int[cols];
+                    for (int k = 0; k < cols; k++) priorRuns[k] = -1;
+                    for (int ty = 0; ty < rows; ty++)
                     {
-                        int bh = Math.Min(bandHeight, h - y0);
-                        int bMinX = w, bMaxX = -1, bMinY = -1, bMaxY = -1;
-
-                        for (int r = 0; r < bh; r++)
+                        int[] currentRuns = new int[cols];
+                        for (int k = 0; k < cols; k++) currentRuns[k] = -1;
+                        int y0 = ty * tileH, bh = Math.Min(tileH, h - y0);
+                        int tx = 0;
+                        while (tx < cols)
                         {
-                            int y = y0 + r;
-                            int rowOff = y * stride;
-                            int rowMinX, rowMaxX;
-                            if (FindRowDiffBoundsAndCopy(pCur + rowOff, pPrevBase + rowOff, w, out rowMinX, out rowMaxX))
+                            if (!TileChangedAndCopy(pCur, pPrevBase, stride, tx * tileW, y0,
+                                    Math.Min(tileW, w - tx * tileW), bh)) { tx++; continue; }
+                            int begin = tx++;
+                            while (tx < cols && TileChangedAndCopy(pCur, pPrevBase, stride,
+                                    tx * tileW, y0, Math.Min(tileW, w - tx * tileW), bh)) tx++;
+                            int endCol = tx;
+                            int oldIndex = priorRuns[begin];
+                            bool extend = oldIndex >= 0 && boxes[oldIndex].X1 == begin * tileW &&
+                                boxes[oldIndex].X2 == Math.Min(w, endCol * tileW) - 1 &&
+                                boxes[oldIndex].Y2 == y0 - 1;
+                            int index;
+                            if (extend)
                             {
-                                if (bMinY < 0) bMinY = y;
-                                bMaxY = y;
-                                if (rowMinX < bMinX) bMinX = rowMinX;
-                                if (rowMaxX > bMaxX) bMaxX = rowMaxX;
-                            }
-                        }
-
-                        if (bMinY >= 0)
-                        {
-                            if (curBox.X1 < 0)
-                            {
-                                curBox = new DirtyBox { X1 = bMinX, Y1 = bMinY, X2 = bMaxX, Y2 = bMaxY };
-                            }
-                            else if (bMinY - curBox.Y2 <= bandHeight)
-                            {
-                                if (bMinX < curBox.X1) curBox.X1 = bMinX;
-                                if (bMaxX > curBox.X2) curBox.X2 = bMaxX;
-                                curBox.Y2 = bMaxY;
+                                index = oldIndex;
+                                DirtyBox box = boxes[index];
+                                box.Y2 = y0 + bh - 1;
+                                boxes[index] = box;
                             }
                             else
                             {
-                                boxes.Add(curBox);
-                                curBox = new DirtyBox { X1 = bMinX, Y1 = bMinY, X2 = bMaxX, Y2 = bMaxY };
+                                index = boxes.Count;
+                                boxes.Add(new DirtyBox { X1 = begin * tileW, Y1 = y0,
+                                    X2 = Math.Min(w, endCol * tileW) - 1, Y2 = y0 + bh - 1 });
                             }
+                            currentRuns[begin] = index;
                         }
+                        priorRuns = currentRuns;
                     }
-
-                    if (curBox.X1 >= 0) boxes.Add(curBox);
+                    // Cap rectangle overhead on noisy/high-motion screens. All
+                    // dirty pixels remain covered by the fallback bounding box.
+                    if (boxes.Count > 128)
+                    {
+                        int x1 = w, y1 = h, x2 = 0, y2 = 0;
+                        foreach (DirtyBox box in boxes)
+                        {
+                            x1 = Math.Min(x1, box.X1); y1 = Math.Min(y1, box.Y1);
+                            x2 = Math.Max(x2, box.X2); y2 = Math.Max(y2, box.Y2);
+                        }
+                        boxes.Clear();
+                        boxes.Add(new DirtyBox { X1 = x1, Y1 = y1, X2 = x2, Y2 = y2 });
+                    }
                 }
 
                 if (boxes.Count == 0) return 0;
@@ -2180,6 +2595,21 @@ private static bool IsExtendedVirtualKey(byte vk)
                     int bw = b.X2 - b.X1 + 1;
                     int bh = b.Y2 - b.Y1 + 1;
                     int area = bw * bh;
+                    // RRE is lossless and extremely compact for flat desktop
+                    // fills and the secure-desktop unavailable screen.
+                    if (useRre && use16Bit && area >= 128)
+                    {
+                        ushort flatColor;
+                        if (TryGetSolid565(pCur, stride, b.X1, b.Y1, bw, bh, out flatColor))
+                        {
+                            WriteRectHeader(packet, ref pos, b.X1, b.Y1, bw, bh, 2u);
+                            packet[pos++] = 0; packet[pos++] = 0;
+                            packet[pos++] = 0; packet[pos++] = 0; // zero subrects
+                            packet[pos++] = (byte)flatColor;
+                            packet[pos++] = (byte)(flatColor >> 8);
+                            continue;
+                        }
+                    }
 
                     if (useTightJpeg && area >= 24000 && bw >= 16 && bh >= 16)
                     {
@@ -2205,6 +2635,51 @@ private static bool IsExtendedVirtualKey(byte vk)
                 packet[3] = (byte)(boxes.Count & 0xFF);
                 return pos;
             }
+        }
+
+        private static bool TryGetSolid565(byte* src, int stride, int x, int y,
+            int w, int h, out ushort color)
+        {
+            byte* p = src + y * stride + x * 4;
+            color = (ushort)(((p[2] & 0xF8) << 8) | ((p[1] & 0xFC) << 3) | (p[0] >> 3));
+            // Check all pixels: never replace a textured area by a flat color.
+            for (int row = 0; row < h; row++)
+            {
+                byte* r = src + (y + row) * stride + x * 4;
+                for (int col = 0; col < w; col++, r += 4)
+                {
+                    ushort c = (ushort)(((r[2] & 0xF8) << 8) | ((r[1] & 0xFC) << 3) | (r[0] >> 3));
+                    if (c != color) return false;
+                }
+            }
+            return true;
+        }
+
+        private static bool TileChangedAndCopy(byte* cur, byte* prev, int stride,
+            int x, int y, int w, int h)
+        {
+            int rowBytes = w * 4;
+            bool changed = false;
+            // Detect first, then copy the entire tile only if something moved.
+            // This avoids touching the previous-frame cache for static areas.
+            for (int r = 0; r < h && !changed; r++)
+            {
+                byte* a = cur + (y + r) * stride + x * 4;
+                byte* b = prev + (y + r) * stride + x * 4;
+                int i = 0;
+                for (; i + 8 <= rowBytes; i += 8)
+                    if (*(ulong*)(a + i) != *(ulong*)(b + i)) { changed = true; break; }
+                for (; !changed && i < rowBytes; i++)
+                    if (a[i] != b[i]) { changed = true; break; }
+            }
+            if (!changed) return false;
+            for (int r = 0; r < h; r++)
+            {
+                byte* a = cur + (y + r) * stride + x * 4;
+                byte* b = prev + (y + r) * stride + x * 4;
+                Buffer.MemoryCopy(a, b, rowBytes, rowBytes);
+            }
+            return true;
         }
 
         private static bool FindRowDiffBoundsAndCopy(byte* curRow, byte* prevRow, int widthPixels, out int minX, out int maxX)
@@ -2627,6 +3102,33 @@ if (vk != 0)
             s.WriteByte((byte)(v & 0xFF));
         }
 
+        // Desktop APIs: capture thread only. Windows security controls whether
+        // the elevated process may open the Winlogon input desktop.
+        private const uint DESKTOP_READOBJECTS = 0x0001;
+        private const uint DESKTOP_CREATEWINDOW = 0x0002;
+        private const uint DESKTOP_WRITEOBJECTS = 0x0080;
+        private const int UOI_NAME = 2;
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern IntPtr OpenInputDesktop(uint dwFlags, bool fInherit, uint dwDesiredAccess);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SetThreadDesktop(IntPtr hDesktop);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool CloseDesktop(IntPtr hDesktop);
+
+        [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode,
+            EntryPoint = "GetUserObjectInformationW")]
+        private static extern bool GetUserObjectInformation(IntPtr hObj, int nIndex,
+            StringBuilder pvInfo, uint nLength, out uint lpnLengthNeeded);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetThreadDesktop(uint dwThreadId);
+
+        [DllImport("kernel32.dll")]
+        private static extern uint GetCurrentThreadId();
+
         private const int SM_CXSCREEN = 0;
         private const int SM_CYSCREEN = 1;
         private const uint SRCCOPY = 0x00CC0020;
@@ -2846,6 +3348,9 @@ if (vk != 0)
           <option value=""120000"">120 seconds</option>
         </select>
         <label><input type=""checkbox"" id=""settingReconnect""> Automatic reconnection</label>
+        <label for=""settingMaxFps"">Max browser update rate (both VNC modes)</label>
+        <select id=""settingMaxFps""><option value=""15"">15 FPS</option><option value=""30"">30 FPS</option><option value=""45"">45 FPS</option><option value=""60"">60 FPS</option></select>
+        <label><input type=""checkbox"" id=""settingPerf""> Performance diagnostics (FPS, bandwidth, decoding)</label>
         <div class=""settingsHelp"">Changes apply immediately and are saved in this browser.</div>
       </div>
     </div>
@@ -2899,23 +3404,32 @@ if (vk != 0)
   const settingWatchdog = document.getElementById('settingWatchdog');
   const settingTimeout = document.getElementById('settingTimeout');
   const settingReconnect = document.getElementById('settingReconnect');
+  const settingMaxFps = document.getElementById('settingMaxFps');
+  const settingPerf = document.getElementById('settingPerf');
   const settingsKey = 'webvnc.connectionSettings.v2';
   let watchdogEnabled = true;
   let watchdogTimeoutMs = 8000;
   let autoReconnectEnabled = true;
+  let browserMaxFps = 60;
+  let browserPerfEnabled = false;
   try {
     const saved = JSON.parse(localStorage.getItem(settingsKey) || '{}');
     watchdogEnabled = saved.watchdog !== false;
     if ([8000,15000,30000,60000,120000].includes(saved.timeout)) watchdogTimeoutMs = saved.timeout;
     autoReconnectEnabled = saved.reconnect !== false;
+    if ([15,30,45,60].includes(saved.maxFps)) browserMaxFps = saved.maxFps;
+    browserPerfEnabled = saved.perf === true;
   } catch (e) { console.warn('WebVNC settings not available:', e); }
   settingWatchdog.checked = watchdogEnabled;
   settingTimeout.value = String(watchdogTimeoutMs);
   settingReconnect.checked = autoReconnectEnabled;
+  settingMaxFps.value = String(browserMaxFps);
+  settingPerf.checked = browserPerfEnabled;
   settingTimeout.disabled = !watchdogEnabled;
   function saveConnectionSettings() {
     try { localStorage.setItem(settingsKey, JSON.stringify({
-      watchdog: watchdogEnabled, timeout: watchdogTimeoutMs, reconnect: autoReconnectEnabled
+      watchdog: watchdogEnabled, timeout: watchdogTimeoutMs, reconnect: autoReconnectEnabled,
+      maxFps: browserMaxFps, perf: browserPerfEnabled
     })); } catch (e) { console.warn('WebVNC could not save settings:', e); }
   }
   function closeSettings() {
@@ -2954,6 +3468,14 @@ if (vk != 0)
       btnConnect.textContent = 'Connect';
       statusEl.textContent = 'Disconnected (auto reconnect OFF)';
     }
+  });
+  settingMaxFps.addEventListener('change', () => {
+    browserMaxFps = Number(settingMaxFps.value);
+    saveConnectionSettings();
+  });
+  settingPerf.addEventListener('change', () => {
+    browserPerfEnabled = settingPerf.checked;
+    saveConnectionSettings();
   });
   const fileDrawer = document.getElementById('fileDrawer');
   const dropZone = document.getElementById('dropZone');
@@ -3550,14 +4072,71 @@ if (vk != 0)
   let lastErrorText = '';
 
   let frameCounter = 0;
+  let paintedFrames = 0;
+  let perfDecodedMs = 0;
+  let perfRenderMs = 0;
+  let perfBytesAtSample = 0;
+  let lastFrameRequestAt = 0;
+  let updateRequestTimer = null;
+  let renderQueued = false;
+  let renderGeneration = 0;
+  let dirtyRegions = [];
+  const maxDirtyRegions = 48;
+
   setInterval(() => {
-    fpsEl.textContent = frameCounter + ' FPS';
-    frameCounter = 0;
+    if (browserPerfEnabled) {
+      const mbps = (receivedBytes - perfBytesAtSample) / (1024 * 1024);
+      fpsEl.textContent = frameCounter + ' updates/s, ' + paintedFrames + ' draws/s, ' + mbps.toFixed(2) + ' MiB/s';
+      fpsEl.title = 'Decode: ' + perfDecodedMs.toFixed(1) + ' ms/s; Canvas: ' + perfRenderMs.toFixed(1) + ' ms/s';
+    } else { fpsEl.textContent = frameCounter + ' FPS'; fpsEl.title = ''; }
+    perfBytesAtSample = receivedBytes;
+    frameCounter = paintedFrames = 0;
+    perfDecodedMs = perfRenderMs = 0;
   }, 1000);
 
   function setFatalStatus(msg) {
     lastErrorText = msg;
     statusEl.textContent = msg;
+  }
+
+  // Decode immediately to the persistent BGRA-compatible ImageData and only
+  // paint on the next animation frame. Both embedded and external RFB benefit.
+  function markDirty(x, y, w, h) {
+    if (w <= 0 || h <= 0) return;
+    // Merge touching/overlapping regions to reduce Canvas API calls.
+    let merged = false;
+    for (const b of dirtyRegions) {
+      if (x <= b.x + b.w && b.x <= x + w && y <= b.y + b.h && b.y <= y + h) {
+        const x2 = Math.max(b.x + b.w, x + w), y2 = Math.max(b.y + b.h, y + h);
+        b.x = Math.min(b.x, x); b.y = Math.min(b.y, y);
+        b.w = x2 - b.x; b.h = y2 - b.y;
+        merged = true;
+        break;
+      }
+    }
+    if (!merged && dirtyRegions.length < maxDirtyRegions) dirtyRegions.push({x, y, w, h});
+    else if (!merged) {
+      // Preserve all changes even when a frame contains many small rects.
+      const b = dirtyRegions[dirtyRegions.length - 1];
+      const x2 = Math.max(b.x + b.w, x + w), y2 = Math.max(b.y + b.h, y + h);
+      b.x = Math.min(b.x, x); b.y = Math.min(b.y, y);
+      b.w = x2 - b.x; b.h = y2 - b.y;
+    }
+    if (!renderQueued) {
+      renderQueued = true;
+      const generation = renderGeneration;
+      requestAnimationFrame(() => {
+        if (generation !== renderGeneration) return;
+        renderQueued = false;
+        if (!fullImg || !dirtyRegions.length) return;
+        const start = performance.now();
+        const regions = dirtyRegions;
+        dirtyRegions = [];
+        for (const b of regions) ctx.putImageData(fullImg, 0, 0, b.x, b.y, b.w, b.h);
+        paintedFrames++;
+        if (browserPerfEnabled) perfRenderMs += performance.now() - start;
+      });
+    }
   }
 
   function drawRawRect16(x, y, w, h, bytes) {
@@ -3569,7 +4148,20 @@ if (vk != 0)
         fullOut32[dstIdx++] = LUT16to32[bytes[s] | (bytes[s + 1] << 8)];
       }
     }
-    ctx.putImageData(fullImg, 0, 0, x, y, w, h);
+    markDirty(x, y, w, h);
+  }
+
+  function drawCopyRect(x, y, w, h, sx, sy) {
+    // Copy from the decoded framebuffer (not the lagging painted canvas).
+    // Reverse row order when destination overlaps source from below.
+    if (y > sy) {
+      for (let r = h - 1; r >= 0; r--)
+        fullOut32.copyWithin((y + r) * fbWidth + x, (sy + r) * fbWidth + sx, (sy + r) * fbWidth + sx + w);
+    } else {
+      for (let r = 0; r < h; r++)
+        fullOut32.copyWithin((y + r) * fbWidth + x, (sy + r) * fbWidth + sx, (sy + r) * fbWidth + sx + w);
+    }
+    markDirty(x, y, w, h);
   }
 
   function sendBytes(arr) {
@@ -3584,7 +4176,19 @@ if (vk != 0)
   let recoveryCloseTimer = null;
   function requestFramebufferUpdate(incremental) {
     if (!ws || ws.readyState !== WebSocket.OPEN || state !== 'NORMAL' || framebufferRequestPending) return false;
+    const gap = Math.max(0, 1000 / browserMaxFps - (performance.now() - lastFrameRequestAt));
+    if (gap > 2) {
+      if (updateRequestTimer === null) {
+        const conn = ws;
+        updateRequestTimer = setTimeout(() => {
+          updateRequestTimer = null;
+          if (ws === conn) requestFramebufferUpdate(incremental);
+        }, Math.ceil(gap));
+      }
+      return false;
+    }
     framebufferRequestPending = true;
+    lastFrameRequestAt = performance.now();
     lastFramebufferRequestMs = Date.now();
     const msg = new Uint8Array(10);
     msg[0] = 3;
@@ -3605,11 +4209,12 @@ if (vk != 0)
     spf[14] = 11; spf[15] = 5; spf[16] = 0;
     sendBytes(spf);
 
-    const se = new Uint8Array(12);
+    const se = new Uint8Array(16);
     se[0] = 2;
-    se[2] = 0; se[3] = 2;
-    se[7] = 1;
-    se[11] = 0;
+    se[2] = 0; se[3] = 3;
+    se[7] = 2;   // RRE (solid-color compression, lossless)
+    se[11] = 1;  // CopyRect
+    se[15] = 0;  // Raw fallback
     sendBytes(se);
   }
 
@@ -3650,17 +4255,6 @@ if (vk != 0)
     try {
     while (true) {
 
-      if (state === 'NORMAL' && rx.peekU8() === 0xFE) {
-        if (rx.length < 6) return;
-        const subType = rx.buf[rx.head + 1];
-        const clipLen = ((rx.buf[rx.head + 2] << 24) | (rx.buf[rx.head + 3] << 16) | (rx.buf[rx.head + 4] << 8) | rx.buf[rx.head + 5]) >>> 0;
-        if (rx.length < 6 + clipLen) return;
-        rx.readBytes(6);
-        const clipBytes = new Uint8Array(clipLen);
-        if (clipLen > 0) clipBytes.set(rx.readBytes(clipLen));
-        handleIncomingClipboard(subType, clipBytes);
-        continue;
-      }
 
       if (state === 'VERSION') {
         const b = rx.readBytes(12);
@@ -3753,6 +4347,9 @@ if (vk != 0)
         const nameBytes = rx.readBytes(nameLen);
         if (!nameBytes) return;
         const desktopName = new TextDecoder().decode(nameBytes);
+        if (!fbWidth || !fbHeight || fbWidth * fbHeight > 16000000) {
+          setFatalStatus('Unsupported desktop size'); ws.close(); return;
+        }
         canvas.width = fbWidth;
         canvas.height = fbHeight;
         fullImg = ctx.createImageData(fbWidth, fbHeight);
@@ -3807,6 +4404,10 @@ if (vk != 0)
           h: rx.readU16BE(),
           enc: rx.readU32BE()
         };
+        if ((curRect.enc === 0 || curRect.enc === 1 || curRect.enc === 2) &&
+            (curRect.w <= 0 || curRect.h <= 0 || curRect.x + curRect.w > fbWidth || curRect.y + curRect.h > fbHeight)) {
+          setFatalStatus('Invalid framebuffer rectangle'); ws.close(); return;
+        }
         state = 'RECT_DATA';
         rectangleStartedMs = Date.now();
       }
@@ -3814,15 +4415,50 @@ if (vk != 0)
         if (curRect.enc === 0) {
           const pixels = rx.readBytes(curRect.w * curRect.h * 2);
           if (!pixels) return;
+          const decodeStart = browserPerfEnabled ? performance.now() : 0;
           drawRawRect16(curRect.x, curRect.y, curRect.w, curRect.h, pixels);
+          if (browserPerfEnabled) perfDecodedMs += performance.now() - decodeStart;
+          finishRect();
+        } else if (curRect.enc === 2) {
+          // RRE rectangle: 4-byte subrect count, 2-byte RGB565 background,
+          // then 10 bytes per subrect (pixel + x,y,w,h).
+          if (rx.length < 6) return;
+          const count = ((rx.buf[rx.head] << 24) | (rx.buf[rx.head + 1] << 16) |
+                         (rx.buf[rx.head + 2] << 8) | rx.buf[rx.head + 3]) >>> 0;
+          if (count > curRect.w * curRect.h || count > 1000000) {
+            setFatalStatus('Excessive RRE subrect count'); ws.close(); return;
+          }
+          const len = 6 + count * 10;
+          if (rx.length < len) return;
+          rx.readU32BE();
+          const bg = rx.readU8() | (rx.readU8() << 8);
+          const t0 = browserPerfEnabled ? performance.now() : 0;
+          const bgColor = LUT16to32[bg];
+          for (let row = curRect.y; row < curRect.y + curRect.h; row++)
+            fullOut32.fill(bgColor, row * fbWidth + curRect.x, row * fbWidth + curRect.x + curRect.w);
+          for (let i = 0; i < count; i++) {
+            const pix = rx.readU8() | (rx.readU8() << 8);
+            const ox = rx.readU16BE(), oy = rx.readU16BE();
+            const rw = rx.readU16BE(), rh = rx.readU16BE();
+            if (!rw || !rh || ox + rw > curRect.w || oy + rh > curRect.h) {
+              setFatalStatus('Invalid RRE subrect'); ws.close(); return;
+            }
+            for (let row = curRect.y + oy; row < curRect.y + oy + rh; row++)
+              fullOut32.fill(LUT16to32[pix], row * fbWidth + curRect.x + ox, row * fbWidth + curRect.x + ox + rw);
+          }
+          markDirty(curRect.x, curRect.y, curRect.w, curRect.h);
+          if (browserPerfEnabled) perfDecodedMs += performance.now() - t0;
           finishRect();
         } else if (curRect.enc === 1) {
           if (rx.length < 4) return;
           const sx = rx.readU16BE();
           const sy = rx.readU16BE();
-          if (curRect.w > 0 && curRect.h > 0) {
-            ctx.drawImage(canvas, sx, sy, curRect.w, curRect.h, curRect.x, curRect.y, curRect.w, curRect.h);
+          if (sx + curRect.w > fbWidth || sy + curRect.h > fbHeight) {
+            setFatalStatus('Invalid CopyRect source'); ws.close(); return;
           }
+          const decodeStart = browserPerfEnabled ? performance.now() : 0;
+          drawCopyRect(curRect.x, curRect.y, curRect.w, curRect.h, sx, sy);
+          if (browserPerfEnabled) perfDecodedMs += performance.now() - decodeStart;
           finishRect();
         } else {
           setFatalStatus('Unsupported encoding: ' + curRect.enc + ' at rect (' + curRect.x + ',' + curRect.y + ' ' + curRect.w + 'x' + curRect.h + ')');
@@ -4057,6 +4693,11 @@ if (vk != 0)
     receivedMessages = 0;
     receivedBytes = 0;
     framebufferRequestPending = false;
+    if (updateRequestTimer !== null) { clearTimeout(updateRequestTimer); updateRequestTimer = null; }
+    dirtyRegions = [];
+    renderQueued = false;
+    renderGeneration++;
+    lastFrameRequestAt = 0;
     rectangleStartedMs = 0;
     if (recoveryCloseTimer) { clearTimeout(recoveryCloseTimer); recoveryCloseTimer = null; }
     pendingIncomingPng = null;
@@ -4088,7 +4729,16 @@ if (vk != 0)
       lastDataMs = Date.now();
       receivedMessages++;
       receivedBytes += ev.data.byteLength || 0;
-      rx.push(new Uint8Array(ev.data));
+      const incoming = new Uint8Array(ev.data);
+      // The proxy sends clipboard/control packets as dedicated WebSocket
+      // messages. Do not interpret arbitrary 0xFE bytes inside pixel data.
+      if (incoming.length >= 6 && incoming[0] === 0xFE &&
+          incoming[1] >= 1 && incoming[1] <= 4 &&
+          (((incoming[2] << 24) | (incoming[3] << 16) | (incoming[4] << 8) | incoming[5]) >>> 0) === incoming.length - 6) {
+        handleIncomingClipboard(incoming[1], incoming.subarray(6));
+        return;
+      }
+      rx.push(incoming);
       try { processRfb(); }
       catch (e) { diagnostic('PARSER EXCEPTION', String(e)); triggerFrozenRecovery('parser exception'); }
     };
@@ -4105,6 +4755,10 @@ if (vk != 0)
         ' durationMs=' + (wsOpenedAt ? Date.now() - wsOpenedAt : 0));
       ws = null;
       state = 'IDLE';
+      if (updateRequestTimer !== null) { clearTimeout(updateRequestTimer); updateRequestTimer = null; }
+      dirtyRegions = [];
+      renderQueued = false;
+      renderGeneration++;
       btnConnect.textContent = 'Connect';
       btnCad.disabled = true;
       btnSendClip.disabled = true;
