@@ -1,0 +1,5 @@
+C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe /target:winexe /out:WebVncUpdater.exe WebVncUpdater.cs
+
+C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe /optimize+ /unsafe /target:winexe /r:System.Windows.Forms.dll /r:System.Drawing.dll /win32icon:app.ico /out:WebVncProxyAllInOne.exe WebVncProxyAllInOne.cs
+
+C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe /optimize+ /unsafe /target:winexe /r:System.Windows.Forms.dll /r:System.Drawing.dll /win32icon:app.ico /out:WebVncProxyAllInOne.new WebVncProxyAllInOne.cs
