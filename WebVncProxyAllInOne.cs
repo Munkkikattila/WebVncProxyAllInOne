@@ -385,7 +385,15 @@ class WebVncProxy
                 {
                     TcpClient client = listener.AcceptTcpClient();
                     ConfigureSocket(client);
-                    Thread t = new Thread(delegate() { HandleClient(client, vncPort); });
+                    Thread t = new Thread(delegate() {
+                        try { HandleClient(client, vncPort); }
+                        catch (Exception ex) {
+                            if (ex is ObjectDisposedException || ex is IOException || ex is SocketException)
+                                Log("Client connection ended: " + ex.Message);
+                            else Log("Client handler error: " + ex.ToString());
+                            try { client.Close(); } catch { }
+                        }
+                    });
                     t.IsBackground = true;
                     t.Start();
                 }
@@ -1348,6 +1356,9 @@ class WebVncProxy
             int pendingPing = 0, pendingPingTick = 0, pingSequence = 0;
             int lastPongTick = Environment.TickCount;
             int heartbeatTimedOut = 0;
+            // Construct the read buffer before any worker can close wsStream.
+            // BufferedStream construction checks that the underlying stream is open.
+            BufferedStream bufferedWs = new BufferedStream(wsStream, 65536);
             Thread heartbeatThread = new Thread(delegate()
             {
                 try
@@ -1463,7 +1474,6 @@ class WebVncProxy
             clipWatcher.IsBackground = true;
             clipWatcher.Start();
 
-            BufferedStream bufferedWs = new BufferedStream(wsStream, 65536);
             byte[] hdrBuf = new byte[14];
             try
             {
