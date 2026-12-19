@@ -1088,6 +1088,21 @@ class WebVncProxy
                 string fileName = GetQueryParam(query, "name");
                 HandleFileDownload(stream, fileName);
             }
+            else if (path == "/manager/list" && method == "GET")
+            {
+                if (!CheckHttpAuth(headerText, ipKey)) { SendHttpText(stream, 401, "Unauthorized"); return; }
+                HandleManagerList(stream, GetQueryParam(query, "path"));
+            }
+            else if (path == "/manager/download" && method == "GET")
+            {
+                if (!CheckHttpAuth(headerText, ipKey)) { SendHttpText(stream, 401, "Unauthorized"); return; }
+                HandleManagerDownload(stream, GetQueryParam(query, "path"));
+            }
+            else if (path == "/manager/upload" && method == "POST")
+            {
+                if (!CheckHttpAuth(headerText, ipKey)) { SendHttpText(stream, 401, "Unauthorized"); return; }
+                HandleManagerUpload(stream, headerText, query);
+            }
             else if (path == "/files/upload" && method == "POST")
             {
                 if (!CheckHttpAuth(headerText, ipKey)) { SendHttpText(stream, 401, "Unauthorized"); return; }
@@ -1166,6 +1181,148 @@ class WebVncProxy
         }
     }
 
+    // Separate authenticated file manager. Only local drive paths are accepted;
+    // no UNC paths, device namespaces or reparse-point traversal.
+    static string ManagerPath(string raw, bool directory)
+    {
+        if (string.IsNullOrWhiteSpace(raw) || raw.Length > 1024) throw new IOException("Invalid path");
+        if (raw.StartsWith(@"\\") || raw.StartsWith(@"//") || raw.IndexOf(':', 2) >= 0)
+            throw new IOException("Network and device paths are not supported");
+        string full = Path.GetFullPath(raw);
+        string root = Path.GetPathRoot(full);
+        if (root == null || root.Length != 3 || root[1] != ':' || root[2] != '\\' ||
+            !char.IsLetter(root[0]) || !full.StartsWith(root, StringComparison.OrdinalIgnoreCase))
+            throw new IOException("Only local drive paths are supported");
+        DriveInfo drive = new DriveInfo(root);
+        if (drive.DriveType != DriveType.Fixed && drive.DriveType != DriveType.Removable)
+            throw new IOException("Drive type not permitted");
+        // Reject reparse points in each existing ancestor, including final path.
+        string check = root;
+        if ((File.GetAttributes(check) & FileAttributes.ReparsePoint) != 0) throw new IOException("Reparse point not permitted");
+        string tail = full.Substring(root.Length);
+        foreach (string part in tail.Split(new char[] { '\\' }, StringSplitOptions.RemoveEmptyEntries))
+        {
+            check = Path.Combine(check, part);
+            if (File.Exists(check) || Directory.Exists(check))
+                if ((File.GetAttributes(check) & FileAttributes.ReparsePoint) != 0)
+                    throw new IOException("Reparse point not permitted");
+        }
+        if (directory ? !Directory.Exists(full) : !File.Exists(full))
+            throw new FileNotFoundException("Path not found");
+        return full;
+    }
+    static void SendManagerJson(Stream stream, string json)
+    {
+        byte[] body = Encoding.UTF8.GetBytes(json);
+        string header = "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: " + body.Length +
+            "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+        byte[] h = Encoding.ASCII.GetBytes(header);
+        stream.Write(h, 0, h.Length); stream.Write(body, 0, body.Length);
+    }
+    static void HandleManagerList(Stream stream, string raw)
+    {
+        try
+        {
+            StringBuilder json = new StringBuilder();
+            if (string.IsNullOrEmpty(raw))
+            {
+                json.Append("{\"path\":\"\",\"parent\":null,\"items\":[");
+                bool first = true;
+                foreach (DriveInfo d in DriveInfo.GetDrives())
+                {
+                    if ((d.DriveType != DriveType.Fixed && d.DriveType != DriveType.Removable) || !d.IsReady) continue;
+                    if (!first) json.Append(','); first = false;
+                    json.Append("{\"name\":\"").Append(EscapeJson(d.Name)).Append("\",\"path\":\"")
+                        .Append(EscapeJson(d.RootDirectory.FullName)).Append("\",\"dir\":true,\"size\":0,\"mtime\":\"\"}");
+                }
+                json.Append("]}");
+            }
+            else
+            {
+                string dir = ManagerPath(raw, true);
+                string root = Path.GetPathRoot(dir);
+                string parent = string.Equals(dir.TrimEnd('\\'), root.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)
+                    ? null : Path.GetDirectoryName(dir.TrimEnd('\\'));
+                json.Append("{\"path\":\"").Append(EscapeJson(dir)).Append("\",\"parent\":");
+                json.Append(parent == null ? "null" : "\"" + EscapeJson(parent) + "\"");
+                json.Append(",\"items\":[");
+                bool first = true;
+                int count = 0;
+                foreach (string entry in Directory.EnumerateFileSystemEntries(dir))
+                {
+                    if (++count > 2000) break;
+                    try
+                    {
+                        FileAttributes attr = File.GetAttributes(entry);
+                        if ((attr & FileAttributes.ReparsePoint) != 0) continue;
+                        bool isDir = (attr & FileAttributes.Directory) != 0;
+                        FileSystemInfo info = isDir ? (FileSystemInfo)new DirectoryInfo(entry) : new FileInfo(entry);
+                        if (!first) json.Append(','); first = false;
+                        json.Append("{\"name\":\"").Append(EscapeJson(info.Name)).Append("\",\"path\":\"")
+                            .Append(EscapeJson(entry)).Append("\",\"dir\":").Append(isDir ? "true" : "false")
+                            .Append(",\"size\":").Append(isDir ? 0L : ((FileInfo)info).Length)
+                            .Append(",\"mtime\":\"").Append(info.LastWriteTime.ToString("yyyy-MM-dd HH:mm")).Append("\"}");
+                    }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
+                }
+                json.Append("]}");
+            }
+            SendManagerJson(stream, json.ToString());
+        }
+        catch (Exception ex) { SendHttpText(stream, 400, "Browse failed: " + ex.Message); }
+    }
+    static void HandleManagerDownload(Stream stream, string raw)
+    {
+        try
+        {
+            string path = ManagerPath(raw, false);
+            FileInfo fi = new FileInfo(path);
+            // Open before sending response, so permission errors remain HTTP errors.
+            using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                string hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename*=UTF-8''" +
+                    Uri.EscapeDataString(fi.Name) + "\r\nContent-Length: " + fs.Length + "\r\nConnection: close\r\n\r\n";
+                byte[] hb = Encoding.ASCII.GetBytes(hdr); stream.Write(hb, 0, hb.Length);
+                byte[] buffer = new byte[65536]; int n;
+                while ((n = fs.Read(buffer, 0, buffer.Length)) > 0) stream.Write(buffer, 0, n);
+            }
+            Log("File manager downloaded: " + path);
+        }
+        catch (Exception ex) { Log("File manager download: " + ex.Message); try { SendHttpText(stream, 400, ex.Message); } catch { } }
+    }
+    static void HandleManagerUpload(Stream stream, string headers, string query)
+    {
+        try
+        {
+            string dir = ManagerPath(GetQueryParam(query, "path"), true);
+            string name = SanitizeFileName(GetQueryParam(query, "name"));
+            if (string.IsNullOrEmpty(name) || name == "." || name == "..") throw new IOException("Invalid filename");
+            Match match = Regex.Match(headers, @"^Content-Length:\s*(\d+)\r?$", RegexOptions.Multiline | RegexOptions.IgnoreCase);
+            long size;
+            if (!match.Success || !long.TryParse(match.Groups[1].Value, out size) || size < 0 || size > 2147483648L)
+                throw new IOException("Invalid upload size (max 2 GiB)");
+            string target = GetUniqueTargetPath(dir, name);
+            long remaining = size;
+            try
+            {
+                using (FileStream fs = new FileStream(target, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    byte[] buf = new byte[65536];
+                    while (remaining > 0)
+                    {
+                        int n = stream.Read(buf, 0, (int)Math.Min(buf.Length, remaining));
+                        if (n <= 0) throw new IOException("Upload interrupted");
+                        fs.Write(buf, 0, n); remaining -= n;
+                    }
+                }
+            }
+            catch { try { File.Delete(target); } catch { } throw; }
+            Log("File manager uploaded: " + target);
+            SendHttpText(stream, 200, Path.GetFileName(target));
+        }
+        catch (Exception ex) { Log("File manager upload: " + ex.Message); try { SendHttpText(stream, 400, ex.Message); } catch { } }
+    }
     static void HandleFileList(Stream stream)
     {
         Directory.CreateDirectory(SharedDirPath);
@@ -3392,7 +3549,22 @@ if (vk != 0)
     </div>
     <div id=""dropZone"">Drop files here or click to send to PC<input type=""file"" id=""fileInput"" multiple style=""display:none;""></div>
     <div id=""fileStatus""></div>
-    <div id=""fileList""></div>
+      <div id=""fileList""></div>
+      <button id=""btnManager"" class=""sec"" type=""button"" style=""padding:7px;cursor:pointer;background:#334155;color:white;border:1px solid #64748b;border-radius:4px"">Advanced download / upload tool</button>
+      <section id=""managerPanel"" style=""display:none;flex-direction:column;gap:7px;min-height:0;flex:1"">
+        <div style=""display:flex;gap:5px;align-items:center"">
+          <button id=""managerDrives"" type=""button"">Drives</button>
+          <button id=""managerUp"" type=""button"">Up</button>
+          <button id=""managerRefresh"" type=""button"">Refresh</button>
+        </div>
+        <div id=""managerPath"" style=""font-size:11px;overflow-wrap:anywhere;color:#9bd1ff""></div>
+        <input id=""managerFilter"" type=""search"" placeholder=""Filter files / folders"" style=""width:100%;padding:6px"">
+        <div id=""managerItems"" style=""flex:1;overflow:auto;min-height:100px;font-size:12px""></div>
+        <div id=""managerStatus"" style=""font-size:12px;color:#9bd1ff"" aria-live=""polite""></div>
+        <button id=""managerDownloadSelected"" type=""button"">Download selected files</button>
+        <button id=""managerUploadButton"" type=""button"">Upload to this folder</button>
+        <input id=""managerUploadInput"" type=""file"" multiple style=""display:none"">
+      </section>
   </div>
 </div>
 
@@ -3514,6 +3686,102 @@ if (vk != 0)
   let pendingIncomingPng = null;
   let sendingClip = false;
 
+    // Advanced host file manager, independent from the quick Downloads drop box.
+    const managerPanel = document.getElementById('managerPanel');
+    const managerItems = document.getElementById('managerItems');
+    const managerStatus = document.getElementById('managerStatus');
+    const managerPathEl = document.getElementById('managerPath');
+    const managerFilter = document.getElementById('managerFilter');
+    const managerUploadInput = document.getElementById('managerUploadInput');
+    let managerCurrent = '';
+    let managerParent = null;
+    let managerEntries = [];
+    let managerSelected = new Set();
+    document.getElementById('btnManager').onclick = () => {
+      const show = managerPanel.style.display !== 'flex';
+      managerPanel.style.display = show ? 'flex' : 'none';
+      document.getElementById('dropZone').style.display = show ? 'none' : '';
+      document.getElementById('fileList').style.display = show ? 'none' : '';
+      document.getElementById('btnRefreshFiles').style.display = show ? 'none' : '';
+      document.getElementById('btnManager').textContent = show ? 'Back to quick Downloads sharing' : 'Advanced download / upload tool';
+      if (show) managerBrowse(managerCurrent);
+    };
+    async function managerBrowse(path) {
+      managerStatus.textContent = 'Loading...';
+      try {
+        const response = await fetch('/manager/list?path=' + encodeURIComponent(path || ''), {headers:authHeaders(),cache:'no-store'});
+        if (!response.ok) throw new Error(await response.text());
+        const data = await response.json();
+        managerCurrent = data.path;
+        managerParent = data.parent;
+        managerEntries = data.items;
+        managerSelected.clear();
+        managerPathEl.textContent = managerCurrent || 'Host drives';
+        managerRender();
+        managerStatus.textContent = data.items.length + ' item(s)';
+      } catch(e) { managerStatus.textContent = 'Browse failed: ' + e.message; }
+    }
+    function managerRender() {
+      const term = managerFilter.value.toLowerCase();
+      managerItems.textContent = '';
+      for (const entry of managerEntries.filter(x => x.name.toLowerCase().includes(term))) {
+        const row = document.createElement('div');
+        row.style.cssText = 'display:flex;align-items:center;gap:6px;padding:5px;border-bottom:1px solid #444';
+        if (!entry.dir) {
+          const box = document.createElement('input');
+          box.type = 'checkbox'; box.checked = managerSelected.has(entry.path);
+          box.addEventListener('change', () => { if (box.checked) managerSelected.add(entry.path); else managerSelected.delete(entry.path); });
+          row.appendChild(box);
+        }
+        const label = document.createElement('button');
+        label.type = 'button'; label.style.cssText = 'flex:1;text-align:left;background:transparent;color:#eee;border:0;overflow-wrap:anywhere;cursor:pointer';
+        label.textContent = (entry.dir ? '📁 ' : '📄 ') + entry.name + (entry.dir ? '' : ' (' + formatBytes(entry.size) + ')');
+        label.title = entry.path;
+        label.onclick = () => entry.dir ? managerBrowse(entry.path) : managerDownload(entry.path);
+        row.appendChild(label);
+        managerItems.appendChild(row);
+      }
+    }
+    managerFilter.addEventListener('input', managerRender);
+    document.getElementById('managerDrives').onclick = () => managerBrowse('');
+    document.getElementById('managerUp').onclick = () => managerBrowse(managerParent || '');
+    document.getElementById('managerRefresh').onclick = () => managerBrowse(managerCurrent);
+    async function managerDownload(path) {
+      managerStatus.textContent = 'Downloading ' + path + '...';
+      try {
+        const res = await fetch('/manager/download?path=' + encodeURIComponent(path), {headers:authHeaders()});
+        if (!res.ok) throw new Error(await res.text());
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a'); a.href = url;
+        a.download = path.split('\\').pop(); document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 30000);
+        managerStatus.textContent = 'Downloaded ' + a.download;
+      } catch(e) { managerStatus.textContent = 'Download failed: ' + e.message; }
+    }
+    document.getElementById('managerDownloadSelected').onclick = async () => {
+      const files = Array.from(managerSelected);
+      if (!files.length) { managerStatus.textContent = 'Select files first.'; return; }
+      for (const path of files) await managerDownload(path);
+    };
+    document.getElementById('managerUploadButton').onclick = () => {
+      if (!managerCurrent) { managerStatus.textContent = 'Open a folder first.'; return; }
+      managerUploadInput.click();
+    };
+    managerUploadInput.onchange = async () => {
+      const files = Array.from(managerUploadInput.files || []);
+      managerUploadInput.value = '';
+      for (const file of files) {
+        managerStatus.textContent = 'Uploading ' + file.name + '...';
+        try {
+          const res = await fetch('/manager/upload?path=' + encodeURIComponent(managerCurrent) + '&name=' + encodeURIComponent(file.name),
+            {method:'POST',headers:authHeaders(),body:file});
+          if (!res.ok) throw new Error(await res.text());
+          managerStatus.textContent = 'Uploaded as ' + await res.text();
+        } catch(e) { managerStatus.textContent = 'Upload failed: ' + e.message; break; }
+      }
+      managerBrowse(managerCurrent);
+    };
   function setToolbarHidden(hidden) {
     document.body.classList.toggle('bar-hidden', hidden);
     if (!hidden) canvas.focus();
@@ -4193,6 +4461,8 @@ if (vk != 0)
   }
 
   let framebufferRequestPending = false;
+  let firstFramebufferReceived = false;
+  let initialFrameRetryCount = 0;
   let rectangleStartedMs = 0;
   let lastRectangleWarningMs = 0;
   let parserBusy = false;
@@ -4391,6 +4661,8 @@ if (vk != 0)
         sendAutoClipToggle(autoClipEnabled);
         if (autoClipEnabled) sendBrowserClipboardToPc(true);
         state = 'NORMAL';
+        firstFramebufferReceived = false;
+        initialFrameRetryCount = 0;
         requestFramebufferUpdate(false);
       }
       else if (state === 'NORMAL') {
@@ -4400,6 +4672,7 @@ if (vk != 0)
           if (rx.length < 4) return;
           rx.readU16BE();
           rectCount = rx.readU16BE();
+          firstFramebufferReceived = true;
           framebufferRequestPending = false;
           state = rectCount > 0 ? 'RECT_HEADER' : 'NORMAL';
           if (rectCount === 0) requestFramebufferUpdate(true);
@@ -4662,6 +4935,18 @@ if (vk != 0)
   let reconnectAttempt = 0;
   let lastDataMs = Date.now();
   let lastFramebufferRequestMs = 0;
+  // Retry the first full framebuffer request only when no framebuffer update
+  // has arrived. Normal rendering and incremental requests are unchanged.
+  setInterval(() => {
+    if (!ws || ws.readyState !== WebSocket.OPEN || state !== 'NORMAL' ||
+        firstFramebufferReceived || !lastFramebufferRequestMs ||
+        Date.now() - lastFramebufferRequestMs < 4000 || initialFrameRetryCount >= 3) return;
+    initialFrameRetryCount++;
+    framebufferRequestPending = false;
+    if (updateRequestTimer !== null) { clearTimeout(updateRequestTimer); updateRequestTimer = null; }
+    diagnostic('INITIAL FRAME RETRY', 'attempt=' + initialFrameRetryCount);
+    requestFramebufferUpdate(false);
+  }, 1000);
   // A single request is issued after each fully decoded update; timers never queue more.
   setInterval(() => {
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
@@ -4730,6 +5015,9 @@ if (vk != 0)
     receivedMessages = 0;
     receivedBytes = 0;
     framebufferRequestPending = false;
+    firstFramebufferReceived = false;
+    initialFrameRetryCount = 0;
+    lastFramebufferRequestMs = 0;
     if (updateRequestTimer !== null) { clearTimeout(updateRequestTimer); updateRequestTimer = null; }
     dirtyRegions = [];
     renderQueued = false;
