@@ -12,13 +12,11 @@ class WebVncUpdater
     {
         if (args.Length != 3) return 2;
         string target = null;
-        string log = null;
         try
         {
             int pid = int.Parse(args[0]);
             target = Encoding.Unicode.GetString(Convert.FromBase64String(args[1]));
             string cmdLine = Encoding.Unicode.GetString(Convert.FromBase64String(args[2]));
-            log = target + ".update.log";
             string dir = Path.GetDirectoryName(target);
             string staged = Path.Combine(dir, "WebVncProxyAllInOne.new");
             string backup = target + ".bak";
@@ -40,12 +38,10 @@ class WebVncUpdater
             psi.WorkingDirectory = dir;
             psi.UseShellExecute = true;
             if (Process.Start(psi) == null) throw new IOException("Failed to launch new server");
-            File.AppendAllText(log, DateTime.Now + " Update completed; new process launched." + Environment.NewLine);
             return 0;
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            try { if (log != null) File.AppendAllText(log, DateTime.Now + " UPDATE FAILED: " + ex + Environment.NewLine); } catch { }
             return 1;
         }
     }

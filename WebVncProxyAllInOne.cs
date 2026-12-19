@@ -40,6 +40,7 @@ class WebVncProxy
         public string CertificateFile = "WebVncCert.pfx";
         public string CertificatePassword = "webvnc";
         public int MaxFps = 60;
+        public double ScrollSpeed = 0.75;
         public bool PerformanceDiagnostics = false;
     }
 
@@ -95,6 +96,12 @@ class WebVncProxy
             switch (key.ToLowerInvariant())
             {
                 case "password": options.Password = value; break;
+                case "scrollspeed":
+                    double speed;
+                    if (!double.TryParse(value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out speed) || double.IsNaN(speed) || double.IsInfinity(speed) || speed < 0.1 || speed > 3.0)
+                        throw new IOException("ScrollSpeed must be between 0.1 and 3.0.");
+                    options.ScrollSpeed = speed;
+                    break;
                 case "maxfps":
                     int fps;
                     if (!int.TryParse(value, out fps) || fps < 1 || fps > 60)
@@ -153,6 +160,8 @@ class WebVncProxy
     private static int ActiveVncPort;
     private static bool StartEmbeddedVnc;
     private static int ConfiguredMaxFps = 60;
+    private static double ConfiguredScrollSpeed = 0.75;
+    private static readonly SemaphoreSlim ClientSlots = new SemaphoreSlim(32, 32);
     private static bool PerfDiagnostics;
     private static TrayAppContext TrayContext;
 
@@ -313,6 +322,7 @@ class WebVncProxy
         }
         EmbeddedVncPassword = settings.Password;
         ConfiguredMaxFps = settings.MaxFps;
+        ConfiguredScrollSpeed = settings.ScrollSpeed;
         PerfDiagnostics = settings.PerformanceDiagnostics;
         CertificatePassword = settings.CertificatePassword;
         VncHost = settings.TargetHost;
@@ -373,6 +383,7 @@ class WebVncProxy
         Log("  Config File : " + Path.Combine(exeDir, "WebVncProxyAllInOne.cfg"));
         Log("  SharedFiles : " + SharedDirPath);
         Log("  Cert File   : " + CertPfxPath);
+        Log("  Scroll speed: " + ConfiguredScrollSpeed.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture));
         Log("  Max FPS     : " + ConfiguredMaxFps + " (embedded capture; browser refresh remains display-limited)");
         Log("  Performance : " + (PerfDiagnostics ? "logging every 10s per embedded client" : "logging off"));
         Log("  Elevated    : " + (isAdmin ? "Yes (Task Manager & admin windows supported)" : "No (use 'Restart as Administrator' in tray for Task Manager)"));
@@ -385,6 +396,7 @@ class WebVncProxy
                 {
                     TcpClient client = listener.AcceptTcpClient();
                     ConfigureSocket(client);
+                    if (!ClientSlots.Wait(0)) { client.Close(); continue; }
                     Thread t = new Thread(delegate() {
                         try { HandleClient(client, vncPort); }
                         catch (Exception ex) {
@@ -393,6 +405,7 @@ class WebVncProxy
                             else Log("Client handler error: " + ex.ToString());
                             try { client.Close(); } catch { }
                         }
+                        finally { ClientSlots.Release(); }
                     });
                     t.IsBackground = true;
                     t.Start();
@@ -596,6 +609,8 @@ class WebVncProxy
         private readonly object _logLock = new object();
         private Form _logForm;
         private TextBox _logBox;
+        private System.Windows.Forms.Timer _logTimer;
+        private int _logVersion, _displayedVersion;
 
         public TrayAppContext()
         {
@@ -621,31 +636,25 @@ class WebVncProxy
             _trayIcon.ContextMenuStrip = menu;
             _trayIcon.Visible = true;
             _trayIcon.DoubleClick += OnShowLog;
+            _logTimer = new System.Windows.Forms.Timer();
+            _logTimer.Interval = 500;
+            _logTimer.Tick += delegate(object sender, EventArgs e) { RefreshLogView(); };
+            _logTimer.Start();
         }
 
         public void AppendLog(string line)
         {
-            lock (_logLock)
-            {
-                _logLines.Add(line);
-                if (_logLines.Count > 300) _logLines.RemoveAt(0);
-            }
-            if (_logForm != null && !_logForm.IsDisposed && _logBox != null)
-            {
-                try
-                {
-                    _logForm.BeginInvoke((MethodInvoker)delegate()
-                    {
-                        if (_logBox != null && !_logBox.IsDisposed)
-                        {
-                            _logBox.AppendText(line + "\r\n");
-                        }
-                    });
-                }
-                catch { }
-            }
+            lock (_logLock) { _logLines.Add(line); if (_logLines.Count > 300) _logLines.RemoveAt(0); _logVersion++; }
         }
-
+        private void RefreshLogView()
+        {
+            if (_logForm == null || _logForm.IsDisposed || !_logForm.Visible || _logBox == null || _logBox.IsDisposed) return;
+            string text;
+            lock (_logLock) { if (_displayedVersion == _logVersion) return; text = string.Join("\r\n", _logLines.ToArray()) + "\r\n"; _displayedVersion = _logVersion; }
+            _logBox.Text = text;
+            _logBox.SelectionStart = _logBox.TextLength;
+            _logBox.ScrollToCaret();
+        }
         private void OnCopyUrl(object sender, EventArgs e)
         {
             string url = GetLanUrl();
@@ -748,6 +757,7 @@ class WebVncProxy
                 };
             }
             _logForm.Show();
+            _displayedVersion = -1; RefreshLogView();
             _logForm.BringToFront();
         }
 
@@ -1007,6 +1017,8 @@ class WebVncProxy
         string ipKey = GetClientIpKey(client.Client.RemoteEndPoint);
         using (client)
         {
+            client.ReceiveTimeout = 15000;
+            client.SendTimeout = 15000;
             SslStream sslStream = new SslStream(client.GetStream(), false);
             try
             {
@@ -1020,6 +1032,8 @@ class WebVncProxy
 
             Stream stream = sslStream;
             string headerText = ReadHttpHeaders(stream);
+            client.ReceiveTimeout = 0;
+            client.SendTimeout = 0;
             if (string.IsNullOrEmpty(headerText)) return;
 
             string[] lines = headerText.Split(new[] { "\r\n" }, StringSplitOptions.None);
@@ -1774,7 +1788,7 @@ private static bool IsExtendedVirtualKey(byte vk)
                 {
                     TcpClient c = vncListener.AcceptTcpClient();
                     ConfigureSocket(c);
-                    Thread t = new Thread(delegate() { ServeClient(c); });
+                    Thread t = new Thread(delegate() { try { ServeClient(c); } catch (Exception ex) { Log("Embedded client error: " + ex.Message); } finally { try { c.Close(); } catch { } } });
                     t.IsBackground = true;
                     t.Start();
                 }
@@ -3257,7 +3271,7 @@ if (vk != 0)
 
     static string GetHtmlPage()
     {
-        return @"<!DOCTYPE html>
+        string html = @"<!DOCTYPE html>
 <html lang=""en"">
 <head>
 <meta charset=""utf-8"">
@@ -4557,15 +4571,28 @@ if (vk != 0)
     sendPointerEvent(p.x, p.y, buttonMask);
   });
   canvas.addEventListener('contextmenu', e => e.preventDefault());
+  const scrollSpeed = __SCROLL_SPEED__;
+  // Scale actual RFB wheel ticks, not browser pixel deltas. Each wheel event
+  // used to create one full 120-unit Windows wheel step regardless of deltaY.
+  let wheelTickCredit = 0;
+  let wheelLastDirection = 0;
   canvas.addEventListener('wheel', e => {
     if (state === 'IDLE') return;
     e.preventDefault();
+    if (!Number.isFinite(e.deltaY) || e.deltaY === 0) return;
+    const direction = e.deltaY < 0 ? -1 : 1;
+    if (direction !== wheelLastDirection) wheelTickCredit = 0;
+    wheelLastDirection = direction;
+    wheelTickCredit += scrollSpeed;
     const p = getCanvasCoords(e);
-    const bit = e.deltaY < 0 ? 8 : 16;
-    sendPointerEvent(p.x, p.y, buttonMask | bit);
-    sendPointerEvent(p.x, p.y, buttonMask);
+    let steps = Math.min(8, Math.floor(wheelTickCredit));
+    wheelTickCredit -= steps;
+    const bit = direction < 0 ? 8 : 16;
+    while (steps-- > 0) {
+      sendPointerEvent(p.x, p.y, buttonMask | bit);
+      sendPointerEvent(p.x, p.y, buttonMask);
+    }
   }, { passive: false });
-
   const KEYSYM_MAP = {
     Backspace: 0xff08, Tab: 0xff09, Enter: 0xff0d, Escape: 0xff1b,
     Delete: 0xffff, Home: 0xff50, Left: 0xff51, ArrowLeft: 0xff51,
@@ -4830,5 +4857,6 @@ if (vk != 0)
 </script>
 </body>
 </html>";
+        return html.Replace("__SCROLL_SPEED__", ConfiguredScrollSpeed.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture));
     }
 }
