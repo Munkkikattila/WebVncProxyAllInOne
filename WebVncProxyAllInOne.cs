@@ -1282,7 +1282,7 @@ class WebVncProxy
             using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
             {
                 string hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename*=UTF-8''" +
-                    Uri.EscapeDataString(fi.Name) + "\r\nContent-Length: " + fs.Length + "\r\nConnection: close\r\n\r\n";
+                    Uri.EscapeDataString(fi.Name) + "\r\nLast-Modified: " + fi.LastWriteTimeUtc.ToString("R", System.Globalization.CultureInfo.InvariantCulture) + "\r\nContent-Length: " + fs.Length + "\r\nConnection: close\r\n\r\n";
                 byte[] hb = Encoding.ASCII.GetBytes(hdr); stream.Write(hb, 0, hb.Length);
                 byte[] buffer = new byte[65536]; int n;
                 while ((n = fs.Read(buffer, 0, buffer.Length)) > 0) stream.Write(buffer, 0, n);
@@ -1290,6 +1290,21 @@ class WebVncProxy
             Log("File manager downloaded: " + path);
         }
         catch (Exception ex) { Log("File manager download: " + ex.Message); try { SendHttpText(stream, 400, ex.Message); } catch { } }
+    }
+    // Browser File.lastModified is milliseconds since the Unix epoch.
+    static void RestoreUploadModifiedTime(string path, string query)
+    {
+        string value = GetQueryParam(query, "mtime");
+        long ms;
+        if (string.IsNullOrEmpty(value) || !long.TryParse(value, out ms)) return;
+        try
+        {
+            DateTime utc = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMilliseconds(ms);
+            File.SetLastWriteTimeUtc(path, utc);
+        }
+        catch (ArgumentOutOfRangeException) { }
+        catch (IOException ex) { Log("Could not restore upload modification time: " + ex.Message); }
+        catch (UnauthorizedAccessException ex) { Log("Could not restore upload modification time: " + ex.Message); }
     }
     static void HandleManagerUpload(Stream stream, string headers, string query)
     {
@@ -1318,6 +1333,7 @@ class WebVncProxy
                 }
             }
             catch { try { File.Delete(target); } catch { } throw; }
+            RestoreUploadModifiedTime(target, query);
             Log("File manager uploaded: " + target);
             SendHttpText(stream, 200, Path.GetFileName(target));
         }
@@ -1374,6 +1390,7 @@ class WebVncProxy
             "HTTP/1.1 200 OK\r\n" +
             "Content-Type: application/octet-stream\r\n" +
             "Content-Disposition: attachment; filename*=UTF-8''" + encodedName + "\r\n" +
+            "Last-Modified: " + fi.LastWriteTimeUtc.ToString("R", System.Globalization.CultureInfo.InvariantCulture) + "\r\n" +
             "Content-Length: " + fi.Length + "\r\n" +
             "Connection: close\r\n\r\n";
         byte[] hb = Encoding.ASCII.GetBytes(hdr);
@@ -1432,6 +1449,7 @@ class WebVncProxy
         }
 
         string savedName = Path.GetFileName(targetPath);
+        if (remaining == 0) RestoreUploadModifiedTime(targetPath, query);
         Log("Uploaded: " + savedName + " (" + contentLength + " bytes)");
         SendHttpText(stream, 200, savedName);
     }
@@ -1915,7 +1933,7 @@ private static bool IsExtendedVirtualKey(byte vk)
            vk == 0x27 || // Right Arrow
            vk == 0x28 || // Down Arrow
            vk == 0x2D || // Insert
-           vk == 0x2E;   // Delete
+           vk == 0x2E || vk == 0x5B || vk == 0x5C || vk == 0x5D;   // Delete / Windows / Menu
 }
 
         public EmbeddedVncServer(IPAddress bindAddr, int port, string password)
@@ -2664,6 +2682,8 @@ private static bool IsExtendedVirtualKey(byte vk)
                     ReleaseKey(0x10);
                     ReleaseKey(0x11);
                     ReleaseKey(0x12);
+                    ReleaseKey(0x5B);
+                    ReleaseKey(0x5C);
                 }
             }
         }
@@ -3037,7 +3057,7 @@ private static bool IsExtendedVirtualKey(byte vk)
             int absX = (int)Math.Round((x * 65535.0) / (screenW - 1));
             int absY = (int)Math.Round((y * 65535.0) / (screenH - 1));
 
-            INPUT[] inputs = new INPUT[6];
+            INPUT[] inputs = new INPUT[8];
             int count = 0;
 
             inputs[count].type = INPUT_MOUSE;
@@ -3083,7 +3103,21 @@ private static bool IsExtendedVirtualKey(byte vk)
                 inputs[count].u.mi.mouseData = 120;
                 count++;
             }
-            if ((mask & 16) != 0)
+            if ((mask & 32) != 0)
+        {
+            inputs[count].type = INPUT_MOUSE;
+            inputs[count].u.mi.dwFlags = MOUSEEVENTF_HWHEEL;
+            inputs[count].u.mi.mouseData = -120;
+            count++;
+        }
+        if ((mask & 64) != 0)
+        {
+            inputs[count].type = INPUT_MOUSE;
+            inputs[count].u.mi.dwFlags = MOUSEEVENTF_HWHEEL;
+            inputs[count].u.mi.mouseData = 120;
+            count++;
+        }
+        if ((mask & 16) != 0)
             {
                 inputs[count].type = INPUT_MOUSE;
                 inputs[count].u.mi.dx = absX;
@@ -3140,6 +3174,8 @@ private static bool IsExtendedVirtualKey(byte vk)
                     ReleaseKey(0x10);
                     ReleaseKey(0x11);
                     ReleaseKey(0x12);
+                    ReleaseKey(0x5B);
+                    ReleaseKey(0x5C);
                 }
                 return;
             }
@@ -3188,6 +3224,20 @@ if (vk != 0)
         private static byte KeysymToVirtualKey(uint ks)
         {
             if (ks == 0xff08) return 0x08;
+            if (ks == 0xff14) return 0x91; // ScrollLock
+            if (ks == 0xff13) return 0x13; // Pause
+            if (ks == 0xff61) return 0x2C; // PrintScreen
+            if (ks == 0xff7f) return 0x90; // NumLock
+            if (ks == 0xff67) return 0x5D; // Menu
+            if (ks == 0xffeb) return 0x5B; // Left Windows
+            if (ks == 0xffec) return 0x5C; // Right Windows
+            if (ks == 0xffe5) return 0x14; // CapsLock
+            if (ks >= 0xffb0 && ks <= 0xffb9) return (byte)(0x60 + ks - 0xffb0);
+            if (ks == 0xffaa) return 0x6A;
+            if (ks == 0xffab) return 0x6B;
+            if (ks == 0xffad) return 0x6D;
+            if (ks == 0xffaf) return 0x6F;
+            if (ks == 0xffae) return 0x6E;
             if (ks == 0xff09) return 0x09;
             if (ks == 0xff0d) return 0x0D;
             if (ks == 0xff1b) return 0x1B;
@@ -3204,7 +3254,7 @@ if (vk != 0)
             if (ks == 0xffe1 || ks == 0xffe2) return 0x10;
             if (ks == 0xffe3 || ks == 0xffe4) return 0x11;
             if (ks == 0xffe9 || ks == 0xffea) return 0x12;
-            if (ks >= 0xffbe && ks <= 0xffc9) return (byte)(0x70 + (ks - 0xffbe));
+            if (ks >= 0xffbe && ks <= 0xffd5) return (byte)(0x70 + (ks - 0xffbe));
             if (ks >= 'a' && ks <= 'z') return (byte)char.ToUpper((char)ks);
             if (ks >= 'A' && ks <= 'Z') return (byte)ks;
             if (ks >= '0' && ks <= '9') return (byte)ks;
@@ -3326,6 +3376,7 @@ if (vk != 0)
         private const uint MOUSEEVENTF_MIDDLEDOWN = 0x0020;
         private const uint MOUSEEVENTF_MIDDLEUP = 0x0040;
         private const uint MOUSEEVENTF_WHEEL = 0x0800;
+        private const uint MOUSEEVENTF_HWHEEL = 0x01000;
         private const uint MOUSEEVENTF_ABSOLUTE = 0x8000;
 
 
@@ -3533,6 +3584,7 @@ if (vk != 0)
         <select id=""settingMaxFps""><option value=""15"">15 FPS</option><option value=""30"">30 FPS</option><option value=""45"">45 FPS</option><option value=""60"">60 FPS</option></select>
         <label><input type=""checkbox"" id=""settingPerf""> Performance diagnostics (FPS, bandwidth, decoding)</label>
         <div class=""settingsHelp"">Changes apply immediately and are saved in this browser.</div>
+        <div style=""margin-top:14px;color:#888;font-size:10px;text-align:center""> Web-VNC-Proxy-All-In-One </div>
       </div>
     </div>
   <span id=""fps"">0 FPS</span>
@@ -3774,7 +3826,7 @@ if (vk != 0)
       for (const file of files) {
         managerStatus.textContent = 'Uploading ' + file.name + '...';
         try {
-          const res = await fetch('/manager/upload?path=' + encodeURIComponent(managerCurrent) + '&name=' + encodeURIComponent(file.name),
+          const res = await fetch('/manager/upload?path=' + encodeURIComponent(managerCurrent) + '&name=' + encodeURIComponent(file.name) + '&mtime=' + encodeURIComponent(file.lastModified),
             {method:'POST',headers:authHeaders(),body:file});
           if (!res.ok) throw new Error(await res.text());
           managerStatus.textContent = 'Uploaded as ' + await res.text();
@@ -3829,10 +3881,10 @@ if (vk != 0)
   dropZone.ondrop = e => {
     e.preventDefault();
     dropZone.classList.remove('drag');
-    if (e.dataTransfer.files && e.dataTransfer.files.length) uploadFiles(e.dataTransfer.files);
+    if (e.dataTransfer.files && e.dataTransfer.files.length) uploadFiles(Array.from(e.dataTransfer.files));
   };
   fileInput.onchange = () => {
-    if (fileInput.files && fileInput.files.length) uploadFiles(fileInput.files);
+    if (fileInput.files && fileInput.files.length) uploadFiles(Array.from(fileInput.files));
     fileInput.value = '';
   };
 
@@ -3914,10 +3966,12 @@ if (vk != 0)
   }
 
   async function uploadFiles(files) {
-    for (const file of files) {
-      fileStatus.textContent = 'Sending ' + file.name + '...';
+    const batch = Array.from(files);
+    let completed = 0;
+    for (const file of batch) {
+      fileStatus.textContent = 'Sending ' + (completed + 1) + '/' + batch.length + ': ' + file.name + '...';
       try {
-        const res = await fetch('/files/upload?name=' + encodeURIComponent(file.name), {
+        const res = await fetch('/files/upload?name=' + encodeURIComponent(file.name) + '&mtime=' + encodeURIComponent(file.lastModified), {
           method: 'POST',
           headers: authHeaders(),
           body: file
@@ -3927,13 +3981,15 @@ if (vk != 0)
           fileStatus.textContent = 'Upload failed: ' + txt;
           return;
         }
-        fileStatus.textContent = 'Saved as ' + txt;
+        completed++;
+      fileStatus.textContent = 'Sent ' + completed + '/' + batch.length + ': ' + txt;
       } catch {
         fileStatus.textContent = 'Upload error for ' + file.name;
         return;
       }
     }
-    refreshFiles();
+    await refreshFiles();
+    fileStatus.textContent = 'Sent ' + completed + '/' + batch.length + ' file(s).';
   }
 
   function sendClipPacket(subType, bytes) {
@@ -4883,29 +4939,42 @@ if (vk != 0)
     return 0;
   }
 
-  canvas.addEventListener('keydown', e => {
-    if (state === 'IDLE') return;
-    const ks = toKeysym(e);
-    if (ks) { e.preventDefault(); sendKeyEvent(ks, true); }
-  });
-  canvas.addEventListener('keyup', e => {
-    if (state === 'IDLE') return;
-    const ks = toKeysym(e);
-    if (ks) { e.preventDefault(); sendKeyEvent(ks, false); }
-  });
-
-  window.addEventListener('blur', () => {
-    buttonMask = 0;
-    pendingMove = null;
-    if (state !== 'IDLE') {
-      sendKeyEvent(0xffe1, false);
-      sendKeyEvent(0xffe2, false);
-      sendKeyEvent(0xffe3, false);
-      sendKeyEvent(0xffe9, false);
+  // Keep the exact keysym from keydown: e.key may change when modifiers change.
+  const heldRemoteKeys = new Map();
+  function releaseRemoteKeys() {
+    for (const ks of heldRemoteKeys.values()) sendKeyEvent(ks, false);
+    heldRemoteKeys.clear();
+    // Recovery also clears modifiers whose keyup was intercepted by the browser.
+    if (ws && ws.readyState === WebSocket.OPEN) {
       sendKeyEvent(0xFFFFFF02, true);
       sendKeyEvent(0xFFFFFF02, false);
     }
+  }
+  canvas.addEventListener('keydown', e => {
+    if (state === 'IDLE') return;
+    const ks = toKeysym(e);
+    if (!ks) return;
+    e.preventDefault();
+    const id = e.code || e.key;
+    if (heldRemoteKeys.has(id)) return;
+    heldRemoteKeys.set(id, ks);
+    sendKeyEvent(ks, true);
   });
+  window.addEventListener('keyup', e => {
+    if (state === 'IDLE') return;
+    const id = e.code || e.key;
+    const ks = heldRemoteKeys.get(id);
+    if (ks === undefined) return;
+    e.preventDefault();
+    heldRemoteKeys.delete(id);
+    sendKeyEvent(ks, false);
+  });
+  window.addEventListener('blur', () => {
+    buttonMask = 0;
+    pendingMove = null;
+    releaseRemoteKeys();
+  });
+  canvas.addEventListener('blur', releaseRemoteKeys);
 
   btnCad.onclick = () => {
     if (state === 'IDLE') return;
