@@ -781,6 +781,7 @@ class WebVncProxy
     private const byte ClipMarker = 0xFE;
     private const byte ClipTypeText = 0x01;
     private const byte ClipTypeImagePng = 0x02;
+    private const int MaxClipboardImageBytes = 104857600; // 100 MiB PNG, up to 50 megapixels
     private const byte ClipReqSnapshot = 0x03;
 
     private static readonly object ClipStateLock = new object();
@@ -817,7 +818,7 @@ class WebVncProxy
     // Called on a dedicated STA worker, never on the WebSocket receive thread.
     static string SetHostClipboardImagePng(byte[] pngBytes)
     {
-        if (pngBytes == null || pngBytes.Length < 8 || pngBytes.Length > 15728640)
+        if (pngBytes == null || pngBytes.Length < 8 || pngBytes.Length > MaxClipboardImageBytes)
             return "Invalid PNG size (maximum 15 MiB)";
         try
         {
@@ -882,7 +883,7 @@ class WebVncProxy
                     using (MemoryStream ms = new MemoryStream())
                     {
                         img.Save(ms, ImageFormat.Png);
-                        if (ms.Length > 0 && ms.Length <= 15728640) return ms.ToArray();
+                        if (ms.Length > 0 && ms.Length <= MaxClipboardImageBytes) return ms.ToArray();
                     }
                 }
             }
@@ -900,12 +901,12 @@ class WebVncProxy
                     if (o is MemoryStream)
                     {
                         byte[] arr = ((MemoryStream)o).ToArray();
-                        if (arr.Length > 8 && arr.Length <= 15728640) return arr;
+                        if (arr.Length > 8 && arr.Length <= MaxClipboardImageBytes) return arr;
                     }
                     else if (o is byte[])
                     {
                         byte[] arr = (byte[])o;
-                        if (arr.Length > 8 && arr.Length <= 15728640) return arr;
+                        if (arr.Length > 8 && arr.Length <= MaxClipboardImageBytes) return arr;
                     }
                 }
             }
@@ -925,6 +926,7 @@ class WebVncProxy
         byte[] foundBytes = null;
         byte foundType = 0;
 
+        string failure = null;
         Thread t = new Thread(delegate()
         {
             try
@@ -935,10 +937,15 @@ class WebVncProxy
                     {
                         if (img != null)
                         {
+                            if ((long)img.Width * img.Height > 50000000L)
+                            {
+                                failure = "Clipboard image exceeds 50 megapixels";
+                                return;
+                            }
                             using (MemoryStream ms = new MemoryStream())
                             {
                                 img.Save(ms, ImageFormat.Png);
-                                if (ms.Length > 0 && ms.Length <= 15728640)
+                                if (ms.Length > 0 && ms.Length <= MaxClipboardImageBytes)
                                 {
                                     foundBytes = ms.ToArray();
                                     foundType = ClipTypeImagePng;
@@ -975,13 +982,20 @@ class WebVncProxy
                     }
                 }
             }
-            catch { }
+            catch (Exception ex) { failure = ex.GetType().Name + ": " + ex.Message; }
         });
         t.SetApartmentState(ApartmentState.STA);
         t.Start();
-        t.Join(2000);
-
-        if (foundBytes == null || foundType == 0) return false;
+        bool finished = t.Join(5000);
+        if (!finished) failure = "Clipboard STA read timed out after 5 seconds";
+        if (foundBytes == null || foundType == 0)
+        {
+            if (!onlyIfChanged)
+                Log("Clipboard snapshot failed: " + (failure ?? "no supported text or image (or PNG exceeds 100 MiB) in clipboard") +
+                    "; session=" + Process.GetCurrentProcess().SessionId +
+                    "; user=" + Environment.UserName);
+            return false;
+        }
 
         string sig = (foundType == ClipTypeImagePng ? "I:" : "T:") + ComputeHash(foundBytes);
         lock (ClipStateLock)
@@ -1708,7 +1722,7 @@ class WebVncProxy
                         {
                             byte clipSub = payload[1];
                             int clipLen = (payload[2] << 24) | (payload[3] << 16) | (payload[4] << 8) | payload[5];
-                            if (clipLen < 0 || clipLen > 16777216 || (long)clipLen + 6 != payload.Length)
+                            if (clipLen < 0 || clipLen > MaxClipboardImageBytes || (long)clipLen + 6 != payload.Length)
                             {
                                 SendClipboardAck(wsStream, wsWriteLock, false, "Invalid clipboard packet length");
                                 continue;
@@ -1725,6 +1739,12 @@ class WebVncProxy
                                         if (alive) SendWebSocketFrame(wsStream, 0x2, pkt, pkt.Length);
                                     }
                                 }
+                                else
+                                {
+                                    Log(session + "Clipboard snapshot unavailable (empty, busy, or unsupported format)");
+                                    SendClipboardAck(wsStream, wsWriteLock, false,
+                                        "Host clipboard could not be read; check host Status Log for exact error and Windows session");
+                                }
                             }
                             else if (clipSub == 0x04)
                             {
@@ -1738,9 +1758,9 @@ class WebVncProxy
                             }
                             else if (clipSub == ClipTypeImagePng)
                             {
-                                if (clipLen < 8 || clipLen > 15728640)
+                                if (clipLen < 8 || clipLen > MaxClipboardImageBytes)
                                 {
-                                    SendClipboardAck(wsStream, wsWriteLock, false, "PNG must be 8 bytes to 15 MiB");
+                                    SendClipboardAck(wsStream, wsWriteLock, false, "PNG must be 8 bytes to 100 MiB");
                                 }
                                 else if (Interlocked.CompareExchange(ref imageWorkerBusy, 1, 0) != 0)
                                 {
@@ -1817,8 +1837,8 @@ class WebVncProxy
                     for (int i = 0; i < 8; i++) len = (len << 8) | hdrBuf[2 + i];
                 }
                 bool control = op >= 8;
-                if (len > 16777222UL || (control && (!fin || len > 125)) ||
-                    (!control && len + (ulong)message.Length > 16777222UL))
+                if (len > 104857606UL || (control && (!fin || len > 125)) ||
+                    (!control && len + (ulong)message.Length > 104857606UL))
                     throw new IOException("Oversized or invalid WebSocket frame");
                 byte[] mask = new byte[4];
                 if (!ReadExact(stream, mask, 0, 4)) return null;
@@ -4060,7 +4080,7 @@ if (vk != 0)
 
   async function pushPngBytesToPc(pngBytes, labelPrefix) {
     if (!pngBytes || !pngBytes.length) return;
-    if (pngBytes.length > 15728640) { statusEl.textContent = 'Image too large (15 MiB limit)'; return; }
+    if (pngBytes.length > 104857600) { statusEl.textContent = 'Image too large (100 MiB PNG limit)'; return; }
     sendingClip = true;
     lastDataMs = Date.now();
     try {
@@ -4162,11 +4182,24 @@ if (vk != 0)
   });
 
   btnSendClip.onclick = () => sendBrowserClipboardToPc(false);
+  let clipboardRequestTimer = null;
+  function clearClipboardRequestTimer() {
+    if (clipboardRequestTimer !== null) {
+      clearTimeout(clipboardRequestTimer);
+      clipboardRequestTimer = null;
+    }
+  }
   btnGetClip.onclick = async () => {
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
     if (await flushPendingIncomingPng()) return;
-    sendClipPacket(0x03, new Uint8Array(0));
+    clearClipboardRequestTimer();
     statusEl.textContent = 'Requesting PC clipboard...';
+    sendClipPacket(0x03, new Uint8Array(0));
+    clipboardRequestTimer = setTimeout(() => {
+      clipboardRequestTimer = null;
+      if (statusEl.textContent === 'Requesting PC clipboard...')
+        statusEl.textContent = 'PC clipboard request timed out (10 s); check host log';
+    }, 10000);
   };
 
   window.addEventListener('paste', async e => {
@@ -4232,6 +4265,7 @@ if (vk != 0)
   }
 
   async function handleIncomingClipboard(subType, dataBytes) {
+    clearClipboardRequestTimer();
     if (subType === 0x05) {
       const msg = new TextDecoder().decode(dataBytes);
       statusEl.textContent = msg.startsWith('OK:') ? 'PC clipboard: ' + msg.slice(3) : 'Clipboard transfer failed: ' + msg.replace(/^ERROR:/, '');
@@ -5127,7 +5161,7 @@ if (vk != 0)
       // The proxy sends clipboard/control packets as dedicated WebSocket
       // messages. Do not interpret arbitrary 0xFE bytes inside pixel data.
       if (incoming.length >= 6 && incoming[0] === 0xFE &&
-          incoming[1] >= 1 && incoming[1] <= 4 &&
+          incoming[1] >= 1 && incoming[1] <= 5 &&
           (((incoming[2] << 24) | (incoming[3] << 16) | (incoming[4] << 8) | incoming[5]) >>> 0) === incoming.length - 6) {
         handleIncomingClipboard(incoming[1], incoming.subarray(6));
         return;
