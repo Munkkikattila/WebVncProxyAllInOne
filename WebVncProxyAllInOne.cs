@@ -42,6 +42,7 @@ class WebVncProxy
         public int MaxFps = 60;
         public double ScrollSpeed = 0.75;
         public bool PerformanceDiagnostics = false;
+        public bool PersistentDiagnostics = false;
     }
 
     private static bool ParseConfigBoolean(string value, string key)
@@ -109,6 +110,7 @@ class WebVncProxy
                     options.MaxFps = fps;
                     break;
                 case "performancediagnostics": options.PerformanceDiagnostics = ParseConfigBoolean(value, key); break;
+                case "persistentdiagnostics": options.PersistentDiagnostics = ParseConfigBoolean(value, key); break;
                 case "httpsport": options.HttpsPort = ParseConfigPort(value, key); break;
                 case "vncport": options.VncPort = ParseConfigPort(value, key); break;
                 case "vnchost":
@@ -164,6 +166,7 @@ class WebVncProxy
     private static readonly SemaphoreSlim ClientSlots = new SemaphoreSlim(32, 32);
     private static bool PerfDiagnostics;
     private static TrayAppContext TrayContext;
+	
 
     private static readonly Guid FolderIdDownloads = new Guid("374DE290-123F-4565-9164-39C4925E467B");
 
@@ -339,6 +342,7 @@ class WebVncProxy
             return;
         }
 
+        if (settings.PersistentDiagnostics) StartDiskLog();
         TrayContext = new TrayAppContext();
 
         ServerCert = LoadOrCreateSelfSignedCert(CertPfxPath, GetLanIpString());
@@ -386,6 +390,7 @@ class WebVncProxy
         Log("  Scroll speed: " + ConfiguredScrollSpeed.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture));
         Log("  Max FPS     : " + ConfiguredMaxFps + " (embedded capture; browser refresh remains display-limited)");
         Log("  Performance : " + (PerfDiagnostics ? "logging every 10s per embedded client" : "logging off"));
+        Log("  Persistent diagnostics: " + (settings.PersistentDiagnostics ? "on" : "off"));
         Log("  Elevated    : " + (isAdmin ? "Yes (Task Manager & admin windows supported)" : "No (use 'Restart as Administrator' in tray for Task Manager)"));
 
         Thread acceptThread = new Thread(delegate()
@@ -563,10 +568,67 @@ class WebVncProxy
         }
     }
 
+    // Bounded, asynchronous persistent diagnostics: never write to disk on the UI thread.
+    private static readonly object DiskLogLock = new object();
+    private static readonly Queue<string> DiskLogQueue = new Queue<string>();
+    private static readonly AutoResetEvent DiskLogWake = new AutoResetEvent(false);
+    private static int DiskLogStarted;
+    private static string DiskLogPath;
+    private static void StartDiskLog()
+    {
+        if (Interlocked.Exchange(ref DiskLogStarted, 1) != 0) return;
+        DiskLogPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "WebVncDiagnostics.log");
+        Thread writer = new Thread(delegate()
+        {
+            while (true)
+            {
+                DiskLogWake.WaitOne(1000);
+                List<string> batch = new List<string>();
+                lock (DiskLogLock)
+                {
+                    while (DiskLogQueue.Count > 0 && batch.Count < 500) batch.Add(DiskLogQueue.Dequeue());
+                }
+                if (batch.Count == 0) continue;
+                try
+                {
+                    if (File.Exists(DiskLogPath) && new FileInfo(DiskLogPath).Length > 2097152)
+                    {
+                        string old = DiskLogPath + ".1";
+                        if (File.Exists(old)) File.Delete(old);
+                        File.Move(DiskLogPath, old);
+                    }
+                    File.AppendAllLines(DiskLogPath, batch.ToArray(), Encoding.UTF8);
+                }
+                catch { /* Logging must never take down the remote-access server. */ }
+            }
+        });
+        writer.IsBackground = true;
+        writer.Start();
+    }
+    private static string ProcessSummary()
+    {
+        try
+        {
+            using (Process p = Process.GetCurrentProcess())
+                return "threads=" + p.Threads.Count + " workingSetMiB=" + (p.WorkingSet64 / 1048576) +
+                    " privateMiB=" + (p.PrivateMemorySize64 / 1048576) +
+                    " managedMiB=" + (GC.GetTotalMemory(false) / 1048576);
+        }
+        catch { return "process counters unavailable"; }
+    }
     static void Log(string msg)
     {
-        if (TrayContext != null)
-            TrayContext.AppendLog("[" + DateTime.Now.ToString("HH:mm:ss") + "] " + msg);
+        string line = "[" + DateTime.Now.ToString("HH:mm:ss") + "] " + msg;
+        if (TrayContext != null) TrayContext.AppendLog(line);
+        if (Interlocked.CompareExchange(ref DiskLogStarted, 0, 0) != 0)
+        {
+            lock (DiskLogLock)
+            {
+                if (DiskLogQueue.Count >= 2000) DiskLogQueue.Dequeue();
+                DiskLogQueue.Enqueue(DateTime.Now.ToString("yyyy-MM-dd ") + line);
+            }
+            DiskLogWake.Set();
+        }
     }
 
     static string GetLanIpString()
@@ -612,6 +674,31 @@ class WebVncProxy
         private System.Windows.Forms.Timer _logTimer;
         private int _logVersion, _displayedVersion;
 
+        private int _lastUiTick = Environment.TickCount;
+        private void StartUiWatchdog()
+        {
+            Thread monitor = new Thread(delegate()
+            {
+                bool warned = false;
+                while (true)
+                {
+                    Thread.Sleep(2000);
+                    int age = unchecked(Environment.TickCount - Interlocked.CompareExchange(ref _lastUiTick, 0, 0));
+                    if (age > 10000 && !warned)
+                    {
+                        warned = true;
+                        Log("UI WATCHDOG: message loop unresponsive for " + age + " ms; " + ProcessSummary());
+                    }
+                    else if (age < 2000 && warned)
+                    {
+                        warned = false;
+                        Log("UI WATCHDOG: message loop recovered; " + ProcessSummary());
+                    }
+                }
+            });
+            monitor.IsBackground = true;
+            monitor.Start();
+        }
         public TrayAppContext()
         {
             Icon extracted = null;
@@ -638,8 +725,12 @@ class WebVncProxy
             _trayIcon.DoubleClick += OnShowLog;
             _logTimer = new System.Windows.Forms.Timer();
             _logTimer.Interval = 500;
-            _logTimer.Tick += delegate(object sender, EventArgs e) { RefreshLogView(); };
+            _logTimer.Tick += delegate(object sender, EventArgs e) {
+                Interlocked.Exchange(ref _lastUiTick, Environment.TickCount);
+                RefreshLogView();
+            };
             _logTimer.Start();
+            StartUiWatchdog();
         }
 
         public void AppendLog(string line)
@@ -781,10 +872,13 @@ class WebVncProxy
     private const byte ClipMarker = 0xFE;
     private const byte ClipTypeText = 0x01;
     private const byte ClipTypeImagePng = 0x02;
-    private const int MaxClipboardImageBytes = 104857600; // 100 MiB PNG, up to 50 megapixels
+    // Keep a bounded transfer size. 50 MP images should use compressed JPEG transport
+    // rather than allocating multiple 32 MiB PNG/WebSocket copies on .NET 4.0.
+    private const int MaxClipboardImageBytes = 33554432; // 32 MiB PNG safety ceiling
     private const byte ClipReqSnapshot = 0x03;
 
     private static readonly object ClipStateLock = new object();
+    private static readonly SemaphoreSlim ClipboardReaders = new SemaphoreSlim(1, 1);
     private static string LastHostClipHash = "";
 
     static string ComputeHash(byte[] data)
@@ -819,7 +913,7 @@ class WebVncProxy
     static string SetHostClipboardImagePng(byte[] pngBytes)
     {
         if (pngBytes == null || pngBytes.Length < 8 || pngBytes.Length > MaxClipboardImageBytes)
-            return "Invalid PNG size (maximum 15 MiB)";
+            return "Invalid PNG size (maximum 32 MiB)";
         try
         {
             using (MemoryStream ms = new MemoryStream(pngBytes, false))
@@ -864,7 +958,7 @@ class WebVncProxy
     {
         byte[] text = Encoding.UTF8.GetBytes((ok ? "OK:" : "ERROR:") + message);
         byte[] pkt = WrapClipboardWsFrame(0x05, text);
-        lock (writeLock) { try { SendWebSocketFrame(stream, 0x2, pkt, pkt.Length); } catch { } }
+        using (TimedWriteLock.Enter(writeLock)) { try { SendWebSocketFrame(stream, 0x2, pkt, pkt.Length); } catch { } }
     }
 
     static byte[] TryExtractPngFromDataObject(IDataObject dobj)
@@ -927,6 +1021,11 @@ class WebVncProxy
         byte foundType = 0;
 
         string failure = null;
+        if (!ClipboardReaders.Wait(0))
+        {
+            if (!onlyIfChanged) Log("Clipboard snapshot skipped: another clipboard read is active");
+            return false;
+        }
         Thread t = new Thread(delegate()
         {
             try
@@ -983,15 +1082,17 @@ class WebVncProxy
                 }
             }
             catch (Exception ex) { failure = ex.GetType().Name + ": " + ex.Message; }
+            finally { ClipboardReaders.Release(); }
         });
         t.SetApartmentState(ApartmentState.STA);
-        t.Start();
+        try { t.Start(); }
+        catch { ClipboardReaders.Release(); throw; }
         bool finished = t.Join(5000);
         if (!finished) failure = "Clipboard STA read timed out after 5 seconds";
         if (foundBytes == null || foundType == 0)
         {
             if (!onlyIfChanged)
-                Log("Clipboard snapshot failed: " + (failure ?? "no supported text or image (or PNG exceeds 100 MiB) in clipboard") +
+                Log("Clipboard snapshot failed: " + (failure ?? "no supported text or image (or PNG exceeds 32 MiB) in clipboard") +
                     "; session=" + Process.GetCurrentProcess().SessionId +
                     "; user=" + Environment.UserName);
             return false;
@@ -1031,23 +1132,32 @@ class WebVncProxy
         string ipKey = GetClientIpKey(client.Client.RemoteEndPoint);
         using (client)
         {
-            client.ReceiveTimeout = 15000;
-            client.SendTimeout = 15000;
+            client.ReceiveTimeout = 8000;
+            client.SendTimeout = 8000;
             SslStream sslStream = new SslStream(client.GetStream(), false);
             try
             {
-                sslStream.AuthenticateAsServer(ServerCert, false, SslProtocols.Tls12 | SslProtocols.Tls11 | SslProtocols.Tls, false);
+                sslStream.AuthenticateAsServer(ServerCert, false, SslProtocols.Tls12, false);
             }
             catch (Exception ex)
             {
-                Log("TLS handshake failed from " + ipKey + ": " + ex.Message);
+                // Known Schannel certificate-processing failure on some browser attempts.
+                // Keep unexpected TLS failures visible; suppress only this exact known signature.
+                bool knownCertFailure = ex is AuthenticationException &&
+                    ex.InnerException is System.ComponentModel.Win32Exception &&
+                    string.Equals(ex.InnerException.Message,
+                        "An unknown error occurred while processing the certificate",
+                        StringComparison.Ordinal);
+                if (!knownCertFailure)
+                    Log("TLS handshake failed from " + ipKey + ": " + ex.Message +
+                        (ex.InnerException == null ? "" : "; inner=" + ex.InnerException.Message));
                 return;
             }
-
             Stream stream = sslStream;
             string headerText = ReadHttpHeaders(stream);
-            client.ReceiveTimeout = 0;
-            client.SendTimeout = 0;
+            client.ReceiveTimeout = 0; // Long-lived WebSocket reads are governed by heartbeat.
+            client.SendTimeout = 15000;
+            sslStream.WriteTimeout = 15000; // Also bound writes at the TLS stream layer.
             if (string.IsNullOrEmpty(headerText)) return;
 
             string[] lines = headerText.Split(new[] { "\r\n" }, StringSplitOptions.None);
@@ -1526,6 +1636,17 @@ class WebVncProxy
         return Convert.ToBase64String(hash);
     }
 
+    private sealed class TimedWriteLock : IDisposable
+    {
+        private readonly object _gate;
+        private TimedWriteLock(object gate) { _gate = gate; }
+        public static TimedWriteLock Enter(object gate)
+        {
+            if (!Monitor.TryEnter(gate, 15000)) throw new IOException("WebSocket write lock timeout (15 s)");
+            return new TimedWriteLock(gate);
+        }
+        public void Dispose() { Monitor.Exit(_gate); }
+    }
     private static int NextBridgeId = 0;
     static void BridgeWebSocketToVnc(Stream wsStream, int vncPort, string ipKey)
     {
@@ -1583,7 +1704,7 @@ class WebVncProxy
                             try { wsStream.Close(); } catch { }
                             break;
                         }
-                        lock (wsWriteLock)
+                        using (TimedWriteLock.Enter(wsWriteLock))
                         {
                             if (!alive) break;
                             lock (heartbeatLock)
@@ -1600,7 +1721,13 @@ class WebVncProxy
                         }
                     }
                 }
-                catch (Exception ex) { if (alive) Log(session + "Heartbeat stopped: " + ex.Message); }
+                catch (Exception ex)
+                {
+                    if (alive) Log(session + "Heartbeat stopped: " + ex.Message);
+                    alive = false;
+                    try { vncClient.Close(); } catch { }
+                    try { wsStream.Close(); } catch { }
+                }
             });
             heartbeatThread.IsBackground = true;
             heartbeatThread.Start();
@@ -1629,7 +1756,7 @@ class WebVncProxy
                             if (n <= 0) break;
                             read += n;
                         }
-                        lock (wsWriteLock)
+                        using (TimedWriteLock.Enter(wsWriteLock))
                         {
                             if (alive) { SendWebSocketFrame(wsStream, 0x2, buffer, read); Interlocked.Add(ref vncToWsBytes, read); }
                         }
@@ -1662,7 +1789,7 @@ class WebVncProxy
                         if (TryBuildHostClipboardPacket(true, out clipSub, out clipBytes) && clipBytes != null)
                         {
                             byte[] pkt = WrapClipboardWsFrame(clipSub, clipBytes);
-                            lock (wsWriteLock)
+                            using (TimedWriteLock.Enter(wsWriteLock))
                             {
                                 if (alive) SendWebSocketFrame(wsStream, 0x2, pkt, pkt.Length);
                             }
@@ -1710,7 +1837,7 @@ class WebVncProxy
                     }
                     if (opcode == 0x9)
                     {
-                        lock (wsWriteLock)
+                        using (TimedWriteLock.Enter(wsWriteLock))
                         {
                             if (alive) SendWebSocketFrame(wsStream, 0xA, payload, payload.Length);
                         }
@@ -1734,7 +1861,7 @@ class WebVncProxy
                                 if (TryBuildHostClipboardPacket(false, out snapSub, out snapBytes) && snapBytes != null)
                                 {
                                     byte[] pkt = WrapClipboardWsFrame(snapSub, snapBytes);
-                                    lock (wsWriteLock)
+                                    using (TimedWriteLock.Enter(wsWriteLock))
                                     {
                                         if (alive) SendWebSocketFrame(wsStream, 0x2, pkt, pkt.Length);
                                     }
@@ -1760,7 +1887,7 @@ class WebVncProxy
                             {
                                 if (clipLen < 8 || clipLen > MaxClipboardImageBytes)
                                 {
-                                    SendClipboardAck(wsStream, wsWriteLock, false, "PNG must be 8 bytes to 100 MiB");
+                                    SendClipboardAck(wsStream, wsWriteLock, false, "PNG must be 8 bytes to 32 MiB");
                                 }
                                 else if (Interlocked.CompareExchange(ref imageWorkerBusy, 1, 0) != 0)
                                 {
@@ -1795,7 +1922,14 @@ class WebVncProxy
             }
             catch (Exception ex)
             {
-                if (alive) { lock (closeLock) { if (firstClose == "unknown") firstClose = "WS->VNC exception"; } Log(session + "WS->VNC: " + ex.ToString()); }
+                if (alive) { lock (closeLock) { if (firstClose == "unknown") firstClose = "WS->VNC exception"; }
+                    // Expected peer resets are represented by the normal bridge-close summary.
+                    IOException io = ex as IOException;
+                    SocketException socket = ex as SocketException;
+                    if (io != null) socket = io.InnerException as SocketException;
+                    if (socket == null || socket.SocketErrorCode != SocketError.ConnectionReset)
+                        Log(session + "WS->VNC: " + ex.Message);
+                }
             }
             finally
             {
@@ -1837,8 +1971,8 @@ class WebVncProxy
                     for (int i = 0; i < 8; i++) len = (len << 8) | hdrBuf[2 + i];
                 }
                 bool control = op >= 8;
-                if (len > 104857606UL || (control && (!fin || len > 125)) ||
-                    (!control && len + (ulong)message.Length > 104857606UL))
+                if (len > 33554438UL || (control && (!fin || len > 125)) ||
+                    (!control && len + (ulong)message.Length > 33554438UL))
                     throw new IOException("Oversized or invalid WebSocket frame");
                 byte[] mask = new byte[4];
                 if (!ReadExact(stream, mask, 0, 4)) return null;
@@ -1849,7 +1983,7 @@ class WebVncProxy
                 {
                     if (op == 9) // Respond to ping immediately, even during fragmentation.
                     {
-                        lock (replyLock) { SendWebSocketFrame(replyStream, 0xA, data, data.Length); }
+                        using (TimedWriteLock.Enter(replyLock)) { SendWebSocketFrame(replyStream, 0xA, data, data.Length); }
                         continue;
                     }
                     opcode = op;
@@ -2259,6 +2393,7 @@ private static bool IsExtendedVirtualKey(byte vk)
                 bool desktopChanged;
                 bool available = desktop.Prepare(capturer, authTag, out desktopChanged);
                 NetworkStream stream = client.GetStream();
+                stream.WriteTimeout = 15000;
                 stream.ReadTimeout = 15000;
 
                 int width = 0;
@@ -3617,7 +3752,10 @@ if (vk != 0)
   <div id=""fileDrawer"">
     <div style=""display:flex;justify-content:space-between;align-items:center;"">
       <strong>SharedFiles Transfer</strong>
-      <button id=""btnRefreshFiles"" class=""sec"" style=""padding:3px 8px;font-size:12px;"">Refresh</button>
+        <div style=""display:flex;align-items:center;gap:5px"">
+          <button id=""btnRefreshFiles"" class=""sec"" style=""padding:3px 8px;font-size:12px;"">Refresh</button>
+          <button id=""btnCloseFiles"" type=""button"" class=""sec"" aria-label=""Close file transfer panel"" title=""Close file transfer panel"" style=""padding:3px 9px;font-size:16px;cursor:pointer;background:#444;color:white;border:1px solid #666;border-radius:4px"">&times;</button>
+        </div>
     </div>
     <div id=""dropZone"">Drop files here or click to send to PC<input type=""file"" id=""fileInput"" multiple style=""display:none;""></div>
     <div id=""fileStatus""></div>
@@ -3894,6 +4032,7 @@ if (vk != 0)
     fileDrawer.classList.toggle('open');
     if (fileDrawer.classList.contains('open')) refreshFiles();
   };
+  document.getElementById('btnCloseFiles').onclick = () => fileDrawer.classList.remove('open');
   btnRefreshFiles.onclick = () => refreshFiles();
   dropZone.onclick = () => fileInput.click();
   dropZone.ondragover = e => { e.preventDefault(); dropZone.classList.add('drag'); };
@@ -4080,7 +4219,7 @@ if (vk != 0)
 
   async function pushPngBytesToPc(pngBytes, labelPrefix) {
     if (!pngBytes || !pngBytes.length) return;
-    if (pngBytes.length > 104857600) { statusEl.textContent = 'Image too large (100 MiB PNG limit)'; return; }
+    if (pngBytes.length > 33554432) { statusEl.textContent = 'Image too large (32 MiB PNG safety limit)'; return; }
     sendingClip = true;
     lastDataMs = Date.now();
     try {
@@ -4166,7 +4305,7 @@ if (vk != 0)
 
   setInterval(() => {
     if (!autoClipEnabled || state === 'IDLE' || !document.hasFocus()) return;
-    if (pendingIncomingPng || sendingClip) return;
+    if (pendingIncomingPng || sendingClip || clipboardRequestTimer !== null) return;
     sendBrowserClipboardToPc(true);
   }, 1000);
 
