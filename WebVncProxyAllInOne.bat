@@ -1,1 +1,0 @@
-WebVncProxyAllInOne.exe 80 5900 --no-vnc --downloads
