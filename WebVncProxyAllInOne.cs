@@ -1659,13 +1659,24 @@ class WebVncProxy
         ConfigureSocket(vncClient);
         try
         {
-            vncClient.Connect(VncHost, vncPort);
+            // The embedded VNC listener starts on a separate thread. A browser
+            // may connect before that listener has finished binding its port.
+            // Retry only this local startup race, without changing VNC auth.
+            for (int attempt = 0; ; attempt++)
+            {
+                try { vncClient.Connect(VncHost, vncPort); break; }
+                catch (SocketException) 
+                {
+                    if (!StartEmbeddedVnc || attempt >= 9) throw;
+                    Thread.Sleep(200);
+                }
+            }
             Log(session + "Connected to VNC " + VncHost + ":" + vncPort);
         }
         catch (Exception ex)
         {
-            Log("Could not connect to VNC server on " + VncHost + ":" + vncPort + ": " + ex.Message);
-            try { SendWebSocketFrame(wsStream, 0x8, new byte[0], 0); } catch { }
+            Log(session + "VNC backend unavailable at " + VncHost + ":" + vncPort + ": " + ex.Message);
+            try { SendWebSocketFrame(wsStream, 0x8, new byte[] { 0x03, 0xF3 }, 2); } catch { }
             return;
         }
 
@@ -1775,7 +1786,8 @@ class WebVncProxy
             vncToWs.IsBackground = true;
             vncToWs.Start();
 
-            // Automatic host text clipboard watcher (skips images to prevent ping-pong loops)
+            // Track host text separately for every connected browser.
+            string lastAutoHostSignature = "";
             Thread clipWatcher = new Thread(delegate()
             {
                 try
@@ -1786,9 +1798,12 @@ class WebVncProxy
                         if (!alive || !autoClipPush) continue;
                         byte clipSub;
                         byte[] clipBytes;
-                        if (TryBuildHostClipboardPacket(true, out clipSub, out clipBytes) && clipBytes != null)
+                        if (TryBuildHostClipboardPacket(false, out clipSub, out clipBytes) && clipSub == ClipTypeText && clipBytes != null)
                         {
-                            byte[] pkt = WrapClipboardWsFrame(clipSub, clipBytes);
+                                                        string sig = "T:" + ComputeHash(clipBytes);
+                            if (sig == lastAutoHostSignature) continue;
+                            lastAutoHostSignature = sig;
+byte[] pkt = WrapClipboardWsFrame(clipSub, clipBytes);
                             using (TimedWriteLock.Enter(wsWriteLock))
                             {
                                 if (alive) SendWebSocketFrame(wsStream, 0x2, pkt, pkt.Length);
@@ -3690,7 +3705,10 @@ if (vk != 0)
     #settingsPanel { max-height: min(75vh, 540px); overflow-y: auto; }
     #toolbar { gap: 6px; padding: 5px 8px; }
     #toolbar button { padding: 5px 8px; }
-    #toolbar input { width: 112px; }
+    #toolbar input[type=password] { width: 112px; }
+    #toolbar input[type=checkbox] { width: 15px; height: 15px; padding: 0; margin: 0; flex: 0 0 15px; accent-color: #68d391; }
+    #loginForm { gap: 5px; }
+    #rememberPwdLabel { display: inline-flex; align-items: center; gap: 4px; margin-left: 0; cursor: pointer; }
     #status { min-width: 80px; }
   </style>
 </head>
@@ -3700,9 +3718,12 @@ if (vk != 0)
 </div>
 <div id=""toolbar"">
   <strong>WebVNC</strong>
-  <input type=""password"" id=""pwd"" placeholder=""Password"">
-
-  <button id=""btnConnect"">Connect</button>
+  <form id=""loginForm"" autocomplete=""on"" style=""display:inline-flex;align-items:center;gap:6px;margin:0"">
+    <input type=""text"" name=""username"" autocomplete=""username"" value=""webvnc"" tabindex=""-1"" aria-label=""Username"" style=""position:absolute;width:1px;height:1px;opacity:0;pointer-events:none"">
+    <input type=""password"" id=""pwd"" name=""password"" autocomplete=""current-password"" placeholder=""Password"">
+    <button id=""btnConnect"" type=""submit"">Connect</button>
+  </form>
+  <label id=""rememberPwdLabel"" style=""white-space:nowrap;font-size:12px"" title=""Stores password unencrypted in this browser profile""><input type=""checkbox"" id=""rememberPwd""> Remember password</label>
 
 
   <button id=""btnFullscreen"" class=""sec"" title=""Hide toolbar and enter fullscreen"">Fullscreen</button>
@@ -3786,14 +3807,24 @@ if (vk != 0)
   const fpsEl = document.getElementById('fps');
   const pwdEl = document.getElementById('pwd');
   pwdEl.focus();
-  pwdEl.addEventListener('keydown', e => {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      if (state === 'IDLE') {
-        btnConnect.click();
-      }
-      canvas.focus();
+  const rememberPwdEl = document.getElementById('rememberPwd');
+  const rememberedPwdKey = 'webvnc.rememberPassword.v1';
+  try {
+    const remembered = localStorage.getItem(rememberedPwdKey);
+    if (remembered !== null) {
+      rememberPwdEl.checked = true;
+      pwdEl.value = remembered;
     }
+  } catch (e) { /* Storage may be disabled by the browser. */ }
+  function saveRememberedPassword() {
+    try {
+      if (rememberPwdEl.checked) localStorage.setItem(rememberedPwdKey, pwdEl.value);
+      else localStorage.removeItem(rememberedPwdKey);
+    } catch (e) { /* Private browsing or storage restrictions. */ }
+  }
+  rememberPwdEl.addEventListener('change', saveRememberedPassword);
+  pwdEl.addEventListener('input', () => {
+    if (rememberPwdEl.checked) saveRememberedPassword();
   });
   const modeEl = document.getElementById('mode');
   const btnConnect = document.getElementById('btnConnect');
@@ -3893,6 +3924,7 @@ if (vk != 0)
   let fitMode = true;
   let autoClipEnabled = true;
   let lastSentClipSig = '';
+    let hostClipboardWriteUntil = 0;
   let pendingIncomingPng = null;
   let sendingClip = false;
 
@@ -4305,6 +4337,7 @@ if (vk != 0)
 
   setInterval(() => {
     if (!autoClipEnabled || state === 'IDLE' || !document.hasFocus()) return;
+      if (Date.now() < hostClipboardWriteUntil) return;
     if (pendingIncomingPng || sendingClip || clipboardRequestTimer !== null) return;
     sendBrowserClipboardToPc(true);
   }, 1000);
@@ -4414,6 +4447,7 @@ if (vk != 0)
       pendingIncomingPng = null;
       const txt = new TextDecoder().decode(dataBytes);
       lastSentClipSig = quickBytesSig('T', dataBytes);
+        hostClipboardWriteUntil = Date.now() + 2000;
       const ok = await writeTextToBrowserClipboard(txt);
       statusEl.textContent = (ok ? 'Synced PC text' : 'PC text ready') + ' (' + txt.length + ' chars)';
     } else if (subType === 0x02) {
@@ -5350,7 +5384,12 @@ if (vk != 0)
     };
   }
 
-  btnConnect.onclick = () => {
+  // One submit action for both clicking Connect and pressing Enter.
+  // Do not attach a click handler to the submit button: a click also submits
+  // the form, which previously started and immediately cancelled the socket.
+  document.getElementById('loginForm').addEventListener('submit', e => {
+    e.preventDefault();
+    if (rememberPwdEl.checked) saveRememberedPassword();
     if (ws || reconnectTimer) {
       manualDisconnect = true;
       disconnectCause = 'manual-button';
@@ -5358,12 +5397,12 @@ if (vk != 0)
       clearReconnectTimers();
       btnConnect.textContent = 'Connect';
       statusEl.textContent = 'Disconnected';
-      if (ws) { try { ws.close(); } catch { } }
+      if (ws) { try { ws.close(); } catch (err) { } }
     } else {
       reconnectAttempt = 0;
       startConnection(false);
     }
-  };
+  });
 
   window.addEventListener('pagehide', () => diagnostic('PAGE HIDE'));
   document.addEventListener('visibilitychange', () => {
