@@ -4111,6 +4111,7 @@ private static bool IsExtendedVirtualKey(byte vk)
         await document.documentElement.requestFullscreen();
       }
     } catch { }
+    canvas.focus({preventScroll:true});
   };
 
   btnRestoreBar.onclick = async () => {
@@ -4123,11 +4124,15 @@ private static bool IsExtendedVirtualKey(byte vk)
   };
 
   document.addEventListener('fullscreenchange', () => {
+    if (document.fullscreenElement) canvas.focus({preventScroll:true});
     if (!document.fullscreenElement) {
       setToolbarHidden(false);
     }
   });
 
+    // Touch gestures are translated to standard VNC pointer events.
+    // Mouse input and desktop controls remain unchanged.
+    canvas.style.touchAction = 'none';
   canvas.classList.add('fit');
   btnScale.onclick = () => {
     fitMode = !fitMode;
@@ -5157,12 +5162,113 @@ private static bool IsExtendedVirtualKey(byte vk)
     }
   }, 16);
 
+    // One finger: tap=click, hold=right-click, hold-and-move=drag.
+    // Two fingers: touchpad-style scrolling, including horizontal scrolling.
+    let touchGesture = null;
+    let touchHoldTimer = null;
+    let suppressTouchMouseUntil = 0;
+    function cancelTouchHold() {
+      if (touchHoldTimer !== null) { clearTimeout(touchHoldTimer); touchHoldTimer = null; }
+    }
+    function touchPoint(t) { return getCanvasCoords(t); }
+    function touchRelease() {
+      cancelTouchHold();
+      if (touchGesture && touchGesture.dragging) {
+        const p = touchGesture.last;
+        sendPointerEvent(p.x, p.y, 0);
+      }
+      touchGesture = null;
+    }
+    function touchClick(p, mask) {
+      sendPointerEvent(p.x, p.y, mask);
+      sendPointerEvent(p.x, p.y, 0);
+    }
+    canvas.addEventListener('touchstart', e => {
+      if (state === 'IDLE') return;
+      canvas.focus({preventScroll:true});
+      e.preventDefault();
+      suppressTouchMouseUntil = Date.now() + 800;
+      if (e.touches.length >= 2) {
+        touchRelease();
+        const a = e.touches[0], b = e.touches[1];
+        touchGesture = {mode:'scroll', cx:(a.clientX+b.clientX)/2,
+          cy:(a.clientY+b.clientY)/2, vx:0, vy:0,
+          last:touchPoint(a), dragging:false};
+        return;
+      }
+      const t = e.touches[0];
+      const p = touchPoint(t);
+      touchGesture = {mode:'tap', id:t.identifier, sx:t.clientX, sy:t.clientY,
+        last:p, dragging:false, moved:false, longPressed:false};
+      cancelTouchHold();
+      touchHoldTimer = setTimeout(() => {
+        touchHoldTimer = null;
+        if (touchGesture && touchGesture.mode === 'tap' && !touchGesture.moved) {
+          touchGesture.longPressed = true;
+          touchClick(touchGesture.last, 4);
+        }
+      }, 650);
+    }, {passive:false});
+    canvas.addEventListener('touchmove', e => {
+      if (!touchGesture || state === 'IDLE') return;
+      e.preventDefault();
+      if (touchGesture.mode === 'scroll') {
+        if (e.touches.length < 2) return;
+        const a=e.touches[0], b=e.touches[1];
+        const cx=(a.clientX+b.clientX)/2, cy=(a.clientY+b.clientY)/2;
+        touchGesture.vx += cx-touchGesture.cx;
+        touchGesture.vy += cy-touchGesture.cy;
+        touchGesture.cx=cx; touchGesture.cy=cy;
+        const p=touchPoint(a);
+        // 35 CSS pixels per wheel step; cap burst size.
+        let count=0;
+        while (Math.abs(touchGesture.vy)>=35 && count++<6) {
+          const bit=touchGesture.vy>0?8:16;
+          sendPointerEvent(p.x,p.y,bit); sendPointerEvent(p.x,p.y,0);
+          touchGesture.vy += touchGesture.vy>0?-35:35;
+        }
+        count=0;
+        while (Math.abs(touchGesture.vx)>=35 && count++<6) {
+          const bit=touchGesture.vx>0?32:64;
+          sendPointerEvent(p.x,p.y,bit); sendPointerEvent(p.x,p.y,0);
+          touchGesture.vx += touchGesture.vx>0?-35:35;
+        }
+        return;
+      }
+      const t=Array.from(e.touches).find(x=>x.identifier===touchGesture.id);
+      if (!t) return;
+      const p=touchPoint(t); touchGesture.last=p;
+      if (Math.hypot(t.clientX-touchGesture.sx,t.clientY-touchGesture.sy)>9) {
+        touchGesture.moved=true;
+        cancelTouchHold();
+        // A one-finger swipe becomes a mouse drag after a short hold.
+        // No click is generated for a swipe that begins immediately.
+        if (!touchGesture.dragging && !touchGesture.longPressed) {
+          touchGesture.dragging=true;
+          sendPointerEvent(p.x,p.y,1);
+        }
+      }
+      if (touchGesture.dragging) sendPointerEvent(p.x,p.y,1);
+    }, {passive:false});
+    canvas.addEventListener('touchend', e => {
+      if (!touchGesture) return;
+      e.preventDefault();
+      if (touchGesture.mode === 'scroll') {
+        if (e.touches.length < 2) touchRelease();
+        return;
+      }
+      if (e.touches.length) return;
+      const g=touchGesture;
+      if (!g.dragging && !g.longPressed && !g.moved) touchClick(g.last,1);
+      touchRelease();
+    }, {passive:false});
+    canvas.addEventListener('touchcancel', e => { e.preventDefault(); touchRelease(); }, {passive:false});
   canvas.addEventListener('mousemove', e => {
-    if (state === 'IDLE') return;
+    if (Date.now() < suppressTouchMouseUntil || state === 'IDLE') return;
     pendingMove = getCanvasCoords(e);
   });
   canvas.addEventListener('mousedown', e => {
-    if (state === 'IDLE') return;
+    if (Date.now() < suppressTouchMouseUntil || state === 'IDLE') return;
     canvas.focus();
     e.preventDefault();
     if (e.button === 0) buttonMask |= 1;
@@ -5173,7 +5279,7 @@ private static bool IsExtendedVirtualKey(byte vk)
     sendPointerEvent(p.x, p.y, buttonMask);
   });
   window.addEventListener('mouseup', e => {
-    if (state === 'IDLE' || buttonMask === 0) return;
+    if (Date.now() < suppressTouchMouseUntil || state === 'IDLE' || buttonMask === 0) return;
     if (e.button === 0) buttonMask &= ~1;
     else if (e.button === 1) buttonMask &= ~2;
     else if (e.button === 2) buttonMask &= ~4;
@@ -5242,13 +5348,28 @@ private static bool IsExtendedVirtualKey(byte vk)
       sendKeyEvent(0xFFFFFF02, false);
     }
   }
-  canvas.addEventListener('keydown', e => {
-    if (state === 'IDLE') return;
+  function remoteKeyboardTarget(e) {
+    const target = e.target;
+    if (target && target.closest && target.closest('input, textarea, select, button, [contenteditable], [role=dialog]')) return false;
+    return document.activeElement === canvas || document.fullscreenElement !== null && document.body.classList.contains('bar-hidden');
+  }
+  document.addEventListener('keydown', e => {
+    if (state === 'IDLE' || !remoteKeyboardTarget(e)) return;
     const ks = toKeysym(e);
     if (!ks) return;
     e.preventDefault();
     const id = e.code || e.key;
-    if (heldRemoteKeys.has(id)) return;
+    if (heldRemoteKeys.has(id)) {
+      // Browser auto-repeat is a second keydown without an intervening keyup.
+      // A short release/press pulse generates a repeat for both Windows and
+      // Unicode-injected characters, without repeating modifier keys.
+      if (e.repeat && !['Shift','Control','Alt','Meta','AltGraph'].includes(e.key)) {
+        const held = heldRemoteKeys.get(id);
+        sendKeyEvent(held, false);
+        sendKeyEvent(held, true);
+      }
+      return;
+    }
     heldRemoteKeys.set(id, ks);
     sendKeyEvent(ks, true);
   });
@@ -5266,7 +5387,11 @@ private static bool IsExtendedVirtualKey(byte vk)
     pendingMove = null;
     releaseRemoteKeys();
   });
-  canvas.addEventListener('blur', releaseRemoteKeys);
+  // Fullscreen/touch focus transitions must not discard held keys.
+  // Release them when a toolbar control takes focus, or the browser loses focus.
+  document.addEventListener('focusin', e => {
+    if (e.target !== canvas && e.target.closest && e.target.closest('input, textarea, select, button, [contenteditable]')) releaseRemoteKeys();
+  });
 
   btnCad.onclick = () => {
     if (state === 'IDLE') return;
