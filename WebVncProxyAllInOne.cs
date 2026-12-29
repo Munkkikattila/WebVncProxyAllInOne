@@ -879,6 +879,10 @@ class WebVncProxy
 
     private static readonly object ClipStateLock = new object();
     private static readonly SemaphoreSlim ClipboardReaders = new SemaphoreSlim(1, 1);
+    // A timed-out STA worker still owns the semaphore until it actually exits.
+    // Never force-release it: doing so would permit overlapping clipboard access.
+    private static int ClipboardReadTimedOut = 0;
+    private static int ClipboardBusyLastLogTick = 0;
     private static string LastHostClipHash = "";
 
     static string ComputeHash(byte[] data)
@@ -1010,9 +1014,9 @@ class WebVncProxy
         return null;
     }
 
-    // onlyIfChanged == true: auto-sync (text only, skips images to avoid loops)
-    // onlyIfChanged == false: manual pull (supports both text and PNG image)
-    static bool TryBuildHostClipboardPacket(bool onlyIfChanged, out byte clipSubType, out byte[] payloadBytes)
+    // textOnly=true: automatic text polling; false: manual text/image snapshot.
+    // Each browser watcher performs its own change detection.
+    static bool TryBuildHostClipboardPacket(bool onlyIfChanged, bool textOnly, out byte clipSubType, out byte[] payloadBytes)
     {
         clipSubType = 0;
         payloadBytes = null;
@@ -1023,14 +1027,22 @@ class WebVncProxy
         string failure = null;
         if (!ClipboardReaders.Wait(0))
         {
-            if (!onlyIfChanged) Log("Clipboard snapshot skipped: another clipboard read is active");
+            if (!onlyIfChanged)
+            {
+                int now = Environment.TickCount;
+                int last = Interlocked.CompareExchange(ref ClipboardBusyLastLogTick, 0, 0);
+                if (unchecked((uint)(now - last)) >= 30000U &&
+                    Interlocked.CompareExchange(ref ClipboardBusyLastLogTick, now, last) == last)
+                    Log("Clipboard read busy" + (Interlocked.CompareExchange(ref ClipboardReadTimedOut, 0, 0) != 0
+                        ? " (previous STA read exceeded 5 s; waiting for worker to finish)" : "") + "; subsequent reads skipped");
+            }
             return false;
         }
         Thread t = new Thread(delegate()
         {
             try
             {
-                if (!onlyIfChanged && Clipboard.ContainsImage())
+                if (!textOnly && Clipboard.ContainsImage())
                 {
                     using (Image img = Clipboard.GetImage())
                     {
@@ -1055,7 +1067,7 @@ class WebVncProxy
                     }
                 }
 
-                if (!onlyIfChanged)
+                if (!textOnly)
                 {
                     IDataObject dobj = Clipboard.GetDataObject();
                     byte[] fallbackPng = TryExtractPngFromDataObject(dobj);
@@ -1082,13 +1094,25 @@ class WebVncProxy
                 }
             }
             catch (Exception ex) { failure = ex.GetType().Name + ": " + ex.Message; }
-            finally { ClipboardReaders.Release(); }
+            finally
+            {
+                if (Interlocked.Exchange(ref ClipboardReadTimedOut, 0) != 0)
+                    Log("Clipboard STA worker recovered after timeout");
+                ClipboardReaders.Release();
+            }
         });
         t.SetApartmentState(ApartmentState.STA);
         try { t.Start(); }
         catch { ClipboardReaders.Release(); throw; }
         bool finished = t.Join(5000);
-        if (!finished) failure = "Clipboard STA read timed out after 5 seconds";
+        if (!finished)
+        {
+            failure = "Clipboard STA read timed out after 5 seconds";
+            // Worker may be blocked in Windows clipboard COM/GDI code. It must
+            // release the semaphore itself when it exits, not from this thread.
+            if (Interlocked.Exchange(ref ClipboardReadTimedOut, 1) == 0)
+                Log("Clipboard STA read exceeded 5 s; disabling overlapping reads until it completes");
+        }
         if (foundBytes == null || foundType == 0)
         {
             if (!onlyIfChanged)
@@ -1101,10 +1125,9 @@ class WebVncProxy
         string sig = (foundType == ClipTypeImagePng ? "I:" : "T:") + ComputeHash(foundBytes);
         lock (ClipStateLock)
         {
-            if (onlyIfChanged && sig == LastHostClipHash)
-            {
-                return false;
-            }
+            // Auto-sync is deduplicated per browser by lastAutoHostSignature.
+            // The global hash can already match after browser-to-host clipboard
+            // writes or another viewer's poll; it must not suppress host-to-client sync.
             LastHostClipHash = sig;
         }
 
@@ -1798,11 +1821,12 @@ class WebVncProxy
                         if (!alive || !autoClipPush) continue;
                         byte clipSub;
                         byte[] clipBytes;
-                        if (TryBuildHostClipboardPacket(false, out clipSub, out clipBytes) && clipSub == ClipTypeText && clipBytes != null)
+                        if (TryBuildHostClipboardPacket(false, true, out clipSub, out clipBytes) && clipSub == ClipTypeText && clipBytes != null)
                         {
                                                         string sig = "T:" + ComputeHash(clipBytes);
                             if (sig == lastAutoHostSignature) continue;
                             lastAutoHostSignature = sig;
+                            Log(session + "Auto clipboard: host text changed (" + clipBytes.Length + " bytes); sending to browser");
 byte[] pkt = WrapClipboardWsFrame(clipSub, clipBytes);
                             using (TimedWriteLock.Enter(wsWriteLock))
                             {
@@ -1873,7 +1897,7 @@ byte[] pkt = WrapClipboardWsFrame(clipSub, clipBytes);
                             {
                                 byte snapSub;
                                 byte[] snapBytes;
-                                if (TryBuildHostClipboardPacket(false, out snapSub, out snapBytes) && snapBytes != null)
+                                if (TryBuildHostClipboardPacket(false, false, out snapSub, out snapBytes) && snapBytes != null)
                                 {
                                     byte[] pkt = WrapClipboardWsFrame(snapSub, snapBytes);
                                     using (TimedWriteLock.Enter(wsWriteLock))
@@ -2668,7 +2692,32 @@ private static bool IsExtendedVirtualKey(byte vk)
                 int unchangedSleepMs = 5;
                 long diagFrames = 0, diagBytes = 0, diagCaptureMs = 0, diagEncodeMs = 0, diagSendMs = 0;
                 int diagLastTick = Environment.TickCount;
-
+                int workStage = 0; // 0=idle, 1=capture, 2=encode, 3=write
+                int workStageTick = Environment.TickCount;
+                Thread stallMonitor = new Thread(delegate()
+                {
+                    bool warned = false;
+                    while (running)
+                    {
+                        Thread.Sleep(2000);
+                        int stage = Interlocked.CompareExchange(ref workStage, 0, 0);
+                        int age = unchecked(Environment.TickCount - Interlocked.CompareExchange(ref workStageTick, 0, 0));
+                        if (stage != 0 && age > 10000 && !warned)
+                        {
+                            warned = true;
+                            Log(authTag + "CAPTURE WATCHDOG: " +
+                                (stage == 1 ? "desktop capture" : stage == 2 ? "frame encoding" : "VNC socket write") +
+                                " stalled for " + age + " ms; " + ProcessSummary());
+                        }
+                        else if (warned && (stage == 0 || age < 2000))
+                        {
+                            warned = false;
+                            Log(authTag + "CAPTURE WATCHDOG: worker recovered; " + ProcessSummary());
+                        }
+                    }
+                });
+                stallMonitor.IsBackground = true;
+                stallMonitor.Start();
                 while (running)
                 {
                     // Detect desktop changes even when a client has not asked
@@ -2751,6 +2800,8 @@ private static bool IsExtendedVirtualKey(byte vk)
                         Thread.Sleep(MinFrameIntervalMs - elapsed);
                     }
 
+                    Interlocked.Exchange(ref workStageTick, Environment.TickCount);
+                    Interlocked.Exchange(ref workStage, 1);
                     Stopwatch perfTimer = PerfDiagnostics ? Stopwatch.StartNew() : null;
                     available = desktop.Prepare(capturer, authTag, out desktopChanged);
                     if (desktopChanged) refreshAfterDesktopSwitch = true;
@@ -2781,6 +2832,8 @@ private static bool IsExtendedVirtualKey(byte vk)
                     lastFrameWasAvailable = available;
                     refreshAfterDesktopSwitch = false;
                     if (perfTimer != null) { diagCaptureMs += perfTimer.ElapsedMilliseconds; perfTimer.Restart(); }
+                    Interlocked.Exchange(ref workStageTick, Environment.TickCount);
+                    Interlocked.Exchange(ref workStage, 2);
                     int packetLen;
                     if (available)
                     {
@@ -2805,6 +2858,7 @@ private static bool IsExtendedVirtualKey(byte vk)
                     }
 
                     if (perfTimer != null) { diagEncodeMs += perfTimer.ElapsedMilliseconds; perfTimer.Restart(); }
+                    Interlocked.Exchange(ref workStage, 0);
                     if (packetLen == 0)
                     {
                         // Unchanged desktops need not be captured hundreds of times
@@ -2819,9 +2873,12 @@ private static bool IsExtendedVirtualKey(byte vk)
                     }
 
                     unchangedSleepMs = 5;
-                    try
-                    {
-                        stream.Write(outPacket, 0, packetLen);
+                        try
+                        {
+                            Interlocked.Exchange(ref workStageTick, Environment.TickCount);
+                            Interlocked.Exchange(ref workStage, 3);
+                            stream.Write(outPacket, 0, packetLen);
+                            Interlocked.Exchange(ref workStage, 0);
                         lastSendTick = Environment.TickCount;
                         if (perfTimer != null)
                         {
@@ -2840,12 +2897,13 @@ private static bool IsExtendedVirtualKey(byte vk)
                             }
                         }
                     }
-                    catch
-                    {
-                        break;
-                    }
-                }
-                // Release modifier keys from the thread attached to the active
+                      catch
+                      {
+                          Interlocked.Exchange(ref workStage, 0);
+                          break;
+                      }
+                  }
+                  // Release modifier keys from the thread attached to the active
                 // desktop, rather than the socket reader's original desktop.
                 if (Interlocked.CompareExchange(ref inputAvailable, 0, 0) != 0)
                 {
@@ -3350,8 +3408,25 @@ private static bool IsExtendedVirtualKey(byte vk)
                 return;
             }
 
-byte vk = KeysymToVirtualKey(keysym);
-if (vk != 0)
+  // X11 Unicode keysym: 0x01000000 | Unicode scalar. Inject the actual
+  // character rather than guessing Shift/Ctrl/AltGr from the host layout.
+  if ((keysym & 0xFF000000u) == 0x01000000u)
+  {
+      uint codepoint = keysym & 0x00FFFFFFu;
+      if (codepoint >= 0x20u && codepoint <= 0x10FFFFu &&
+          !(codepoint >= 0xD800u && codepoint <= 0xDFFFu))
+      {
+          string chars = char.ConvertFromUtf32((int)codepoint);
+          INPUT[] unicodeInputs = new INPUT[chars.Length];
+          for (int i = 0; i < chars.Length; i++)
+              unicodeInputs[i] = MakeKeyInput(0, chars[i], KEYEVENTF_UNICODE |
+                  (down ? 0u : KEYEVENTF_KEYUP));
+          SendInput((uint)unicodeInputs.Length, unicodeInputs, Marshal.SizeOf(typeof(INPUT)));
+      }
+      return;
+  }
+  byte vk = KeysymToVirtualKey(keysym);
+  if (vk != 0)
 {
     uint flags = (down ? 0u : KEYEVENTF_KEYUP) | (IsExtendedVirtualKey(vk) ? KEYEVENTF_EXTENDEDKEY : 0u);
     INPUT[] inputs = new INPUT[1];
@@ -5140,11 +5215,21 @@ if (vk != 0)
     F7: 0xffc4, F8: 0xffc5, F9: 0xffc6, F10: 0xffc7, F11: 0xffc8, F12: 0xffc9
   };
 
-  function toKeysym(e) {
-    if (KEYSYM_MAP[e.key]) return KEYSYM_MAP[e.key];
-    if (e.key && e.key.length === 1) return e.key.charCodeAt(0);
-    return 0;
-  }
+    function toKeysym(e) {
+      if (KEYSYM_MAP[e.key]) return KEYSYM_MAP[e.key];
+      if (!e.key || Array.from(e.key).length !== 1) return 0;
+      const cp = e.key.codePointAt(0);
+      // AltGr is exposed as Ctrl+Alt on some browsers. Preserve real Ctrl/Alt
+      // shortcuts, but send AltGr's resulting character as Unicode.
+      const altGraph = (e.getModifierState && e.getModifierState('AltGraph')) ||
+        (e.ctrlKey && e.altKey && !e.metaKey && e.code && /^Digit[0-9]$/.test(e.code) && e.key !== e.code.slice(5));
+      const printable = cp >= 0x20 && cp !== 0x7f;
+      const ordinaryShortcut = (e.ctrlKey || e.altKey || e.metaKey) && !altGraph;
+      if (printable && !ordinaryShortcut &&
+          (altGraph || !/^[a-zA-Z0-9 ]$/.test(e.key)))
+        return 0x01000000 | cp;
+      return cp;
+    }
 
   // Keep the exact keysym from keydown: e.key may change when modifiers change.
   const heldRemoteKeys = new Map();
