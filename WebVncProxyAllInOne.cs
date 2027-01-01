@@ -897,7 +897,7 @@ class WebVncProxy
 
     static void SetHostClipboardText(string text)
     {
-        if (text == null) return;
+        if (string.IsNullOrEmpty(text)) return;
         byte[] raw = Encoding.UTF8.GetBytes(text);
         lock (ClipStateLock) { LastHostClipHash = "T:" + ComputeHash(raw); }
 
@@ -1082,7 +1082,7 @@ class WebVncProxy
                 if (Clipboard.ContainsText())
                 {
                     string txt = Clipboard.GetText();
-                    if (txt != null)
+                    if (!string.IsNullOrEmpty(txt))
                     {
                         byte[] raw = Encoding.UTF8.GetBytes(txt);
                         if (raw.Length <= 16777216)
@@ -1460,8 +1460,19 @@ class WebVncProxy
         }
         catch (Exception ex)
         {
-            Log("Video stream: " + ex.Message);
-            try { SendHttpText(stream, 400, "Video stream failed"); } catch { }
+            // Browsers routinely cancel outstanding Range requests when seeking,
+            // switching videos or abandoning thumbnail generation.
+            SocketException socket = ex as SocketException;
+            if (socket == null && ex is IOException) socket = ex.InnerException as SocketException;
+            bool expectedClose = socket != null &&
+                (socket.SocketErrorCode == SocketError.ConnectionReset ||
+                 socket.SocketErrorCode == SocketError.ConnectionAborted ||
+                 socket.SocketErrorCode == SocketError.Shutdown);
+            if (!expectedClose)
+            {
+                Log("Video stream: " + ex.Message);
+                try { SendHttpText(stream, 400, "Video stream failed"); } catch { }
+            }
         }
     }
     private static string GetVideoHtmlPage()
@@ -1469,14 +1480,21 @@ class WebVncProxy
         return @"<!doctype html>
 <html lang=""en""><head><meta charset=""utf-8""><meta name=""viewport"" content=""width=device-width,initial-scale=1""><meta name=""referrer"" content=""no-referrer""><title>WebVNC Video Player</title>
 <style>
-*{box-sizing:border-box}body{margin:0;background:#151515;color:#eee;font:14px system-ui,sans-serif}header{padding:12px;background:#242424;display:flex;gap:10px;align-items:center}button,input{font:inherit}button{padding:7px 11px;background:#345d85;border:0;border-radius:4px;color:white;cursor:pointer}button:hover{background:#487eae}main{display:grid;grid-template-columns:minmax(240px,320px) minmax(0,1fr);height:calc(100vh - 56px)}aside{border-right:1px solid #444;padding:12px;overflow:auto}#path{overflow-wrap:anywhere;color:#9ac7ff;margin:12px 0}#items button{display:block;text-align:left;width:100%;margin:3px 0;background:#292929;overflow-wrap:anywhere}#items button:hover{background:#404040}.videoRow{display:flex!important;align-items:center;gap:9px}.videoRow img{width:112px;height:63px;object-fit:contain;background:#111;flex:none}.videoInfo{min-width:0}.videoMeta{font-size:11px;color:#bbb;margin-top:3px}.videoName{overflow-wrap:anywhere}#filter{width:100%;padding:7px;background:#292929;color:white;border:1px solid #666}section{padding:14px;min-width:0;display:flex;flex-direction:column;gap:10px}video{width:100%;max-height:calc(100vh - 165px);background:black}#status{color:#9ac7ff;overflow-wrap:anywhere}#title{font-weight:600;overflow-wrap:anywhere}@media(max-width:650px){main{display:flex;flex-direction:column;height:auto}aside{max-height:38vh;border-right:0;border-bottom:1px solid #444}video{max-height:50vh}}
-</style></head><body><header><strong>WebVNC Video Player</strong><span id=""status"" role=""status"">Ready</span></header>
-<main><aside><div><button id=""drives"">Drives</button> <button id=""up"">Up</button> <button id=""refresh"">Refresh</button></div><div id=""path"">Host drives</div><label style=""display:block;margin:8px 0""><input id=""thumbToggle"" type=""checkbox""> Generate thumbnails (slow, default OFF)</label><input id=""filter"" type=""search"" placeholder=""Filter videos and folders""><div id=""items""></div></aside>
+*{box-sizing:border-box}body{margin:0;background:#151515;color:#eee;font:14px system-ui,sans-serif}header{display:none}button,input{font:inherit}button{padding:7px 11px;background:#345d85;border:0;border-radius:4px;color:white;cursor:pointer}button:hover{background:#487eae}main{display:grid;grid-template-columns:minmax(240px,320px) minmax(0,1fr);height:100vh}aside{border-right:1px solid #444;padding:10px;display:flex;flex-direction:column;min-height:0}#path{overflow-wrap:anywhere;color:#9ac7ff;margin:12px 0}#items{flex:1;min-height:80px;overflow-y:auto}#items button{display:block;text-align:left;width:100%;margin:3px 0;background:#292929;overflow-wrap:anywhere}#items button:hover{background:#404040}.videoRow{display:flex!important;align-items:center;gap:9px}.videoRow img{width:112px;height:63px;object-fit:contain;background:#111;flex:none}.videoInfo{min-width:0}.videoMeta{font-size:11px;color:#bbb;margin-top:3px}.videoName{overflow-wrap:anywhere}#filter{width:100%;padding:7px;background:#292929;color:white;border:1px solid #666}section{padding:14px;min-width:0;display:flex;flex-direction:column;gap:10px}video{width:100%;max-height:calc(100vh - 165px);background:black}#status{color:#9ac7ff;overflow-wrap:anywhere}#title{font-weight:600;overflow-wrap:anywhere}@media(max-width:650px){main{display:flex;flex-direction:column;height:auto}aside{max-height:38vh;border-right:0;border-bottom:1px solid #444}video{max-height:50vh}}
+</style></head><body>
+<main><aside><div><button id=""drives"">Drives</button> <button id=""up"">Up</button> <button id=""refresh"">Refresh</button></div><div id=""path"">Host drives</div><input id=""filter"" type=""search"" placeholder=""Filter videos and folders""><div id=""items""></div><label style=""display:block;margin:8px 0 3px""><input id=""thumbToggle"" type=""checkbox"" checked> Thumbnails on/off</label><div id=""status"" role=""status"" style=""font-size:12px"">Ready</div></aside>
 <section><div id=""title"">Choose a video from the host</div><video id=""player"" controls playsinline preload=""metadata""></video><div>Video is streamed in its original format. H.265, MKV and AVI playback depend on browser support.</div></section></main>
 <script>
 (function(){
 'use strict';
 const el=id=>document.getElementById(id), video=el('player');
+ document.addEventListener('keydown',e=>{
+   if(e.key.toLowerCase()!=='f'||e.ctrlKey||e.altKey||e.metaKey||
+      e.target.closest('input,textarea,select,[contenteditable]'))return;
+   e.preventDefault();
+   if(document.fullscreenElement){document.exitFullscreen().catch(()=>{});}
+   else if(video.requestFullscreen){video.requestFullscreen().catch(()=>{});}
+ });
 let current='',parent=null,entries=[],thumbGeneration=0,thumbQueue=[],thumbBusy=false,thumbSeen=new Set();
 const thumbObserver=new IntersectionObserver(items=>{for(const item of items){if(item.isIntersecting){thumbObserver.unobserve(item.target);queueThumb(item.target);}}},{root:null,rootMargin:'80px'});
 function status(s){el('status').textContent=s;}
@@ -2087,7 +2105,7 @@ browse('');
                         if (!alive || !autoClipPush) continue;
                         byte clipSub;
                         byte[] clipBytes;
-                        if (TryBuildHostClipboardPacket(false, true, out clipSub, out clipBytes) && clipSub == ClipTypeText && clipBytes != null)
+                        if (TryBuildHostClipboardPacket(true, true, out clipSub, out clipBytes) && clipSub == ClipTypeText && clipBytes != null)
                         {
                                                         string sig = "T:" + ComputeHash(clipBytes);
                             if (sig == lastAutoHostSignature) continue;
@@ -4013,7 +4031,7 @@ private static bool IsExtendedVirtualKey(byte vk)
   #toolbar button.sec:hover { background: #4a4a4a; }
   #toolbar button.active { background: #2f855a; }
   #fps { font-family: monospace; font-size: 13px; color: #68d391; min-width: 68px; }
-  #status { margin-left: auto; font-size: 13px; color: #aaa; max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #status { display: none; } /* Hide transient toolbar messages to prevent VNC viewport resizing. */
   #mainArea { flex: 1; display: flex; overflow: hidden; position: relative; }
   #viewport { flex: 1; overflow: auto; display: flex; justify-content: center; align-items: center; background: #0a0a0a; }
   canvas { background: #000; cursor: crosshair; outline: none; }
@@ -4049,7 +4067,7 @@ private static bool IsExtendedVirtualKey(byte vk)
     #toolbar input[type=password] { width: 112px; }
     #toolbar input[type=checkbox] { width: 15px; height: 15px; padding: 0; margin: 0; flex: 0 0 15px; accent-color: #68d391; }
     #loginForm { gap: 5px; }
-    #rememberPwdLabel { display: inline-flex; align-items: center; gap: 4px; margin-left: 0; cursor: pointer; }
+    #rememberPwdLabel { display: inline-flex; align-items: center; gap: 4px; margin-left: 0; cursor: pointer; line-height: 1.05; }
     #status { min-width: 80px; }
   </style>
 </head>
@@ -4064,7 +4082,7 @@ private static bool IsExtendedVirtualKey(byte vk)
     <input type=""password"" id=""pwd"" name=""password"" autocomplete=""current-password"" placeholder=""Password"">
     <button id=""btnConnect"" type=""submit"">Connect</button>
   </form>
-  <label id=""rememberPwdLabel"" style=""white-space:nowrap;font-size:12px"" title=""Stores password unencrypted in this browser profile""><input type=""checkbox"" id=""rememberPwd""> Remember password</label>
+  <label id=""rememberPwdLabel"" style=""font-size:12px"" title=""Stores password unencrypted in this browser profile""><input type=""checkbox"" id=""rememberPwd""><span>Remember<br>password</span></label>
 
 
   <button id=""btnFullscreen"" class=""sec"" title=""Hide toolbar and enter fullscreen"">Fullscreen</button>
@@ -5636,7 +5654,24 @@ private static bool IsExtendedVirtualKey(byte vk)
     const ks = toKeysym(e);
     if (!ks) return;
     e.preventDefault();
-    const id = e.code || e.key;
+      const id = e.code || e.key;
+      // AltGr printable characters must not be injected while Ctrl+Alt is down.
+      const altGrPrintable = e.key && Array.from(e.key).length === 1 &&
+        ((e.getModifierState && e.getModifierState('AltGraph')) ||
+         (e.ctrlKey && e.altKey && !e.metaKey &&
+          e.code === 'Digit2' && e.key === '@'));
+      if (altGrPrintable && (ks & 0xFF000000) === 0x01000000) {
+        if (heldRemoteKeys.has(id)) return;
+        const modifiers = [];
+        for (const held of heldRemoteKeys.values()) {
+          if (held === 0xffe3 || held === 0xffe9) modifiers.push(held);
+        }
+        for (const held of modifiers) sendKeyEvent(held, false);
+        sendKeyEvent(ks, true);
+        sendKeyEvent(ks, false);
+        for (const held of modifiers) sendKeyEvent(held, true);
+        return;
+      }
     if (heldRemoteKeys.has(id)) {
       // Browser auto-repeat is a second keydown without an intervening keyup.
       // A short release/press pulse generates a repeat for both Windows and
