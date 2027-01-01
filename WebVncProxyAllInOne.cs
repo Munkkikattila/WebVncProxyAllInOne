@@ -1224,7 +1224,28 @@ class WebVncProxy
                 return;
             }
 
-            if (path == "/files/list" && method == "GET")
+            if (path == "/video/launch" && method == "GET")
+            {
+                if (!CheckHttpAuth(headerText, ipKey)) { SendHttpText(stream, 401, "Unauthorized"); return; }
+                SendHttpText(stream, 200, CreateVideoTicket(ipKey));
+            }
+            else if (path == "/video/player" && method == "GET")
+            {
+                string session = RedeemVideoTicket(GetQueryParam(query, "ticket"), ipKey);
+                if (session == null) { SendHttpText(stream, 401, "Invalid or expired video ticket"); return; }
+                SendVideoPage(stream, session);
+            }
+            else if (path == "/video/list" && method == "GET")
+            {
+                if (!CheckVideoSession(headerText, ipKey)) { SendHttpText(stream, 401, "Unauthorized"); return; }
+                HandleManagerList(stream, GetQueryParam(query, "path"));
+            }
+            else if (path == "/video/stream" && method == "GET")
+            {
+                if (!CheckVideoSession(headerText, ipKey)) { SendHttpText(stream, 401, "Unauthorized"); return; }
+                HandleVideoStream(stream, headerText, GetQueryParam(query, "path"));
+            }
+            else if (path == "/files/list" && method == "GET")
             {
                 if (!CheckHttpAuth(headerText, ipKey)) { SendHttpText(stream, 401, "Unauthorized"); return; }
                 HandleFileList(stream);
@@ -1271,6 +1292,251 @@ class WebVncProxy
                 stream.Flush();
             }
         }
+    }
+
+    // The launch ticket is single-use and expires in 60 seconds. The resulting
+    // HttpOnly cookie is bound to the client IP and expires after 8 hours.
+    private sealed class VideoAuthEntry
+    {
+        public string Ip;
+        public DateTime Expires;
+    }
+    private static readonly object VideoAuthLock = new object();
+    private static readonly Dictionary<string, VideoAuthEntry> VideoTickets = new Dictionary<string, VideoAuthEntry>();
+    private static readonly Dictionary<string, VideoAuthEntry> VideoSessions = new Dictionary<string, VideoAuthEntry>();
+    private static string RandomVideoToken()
+    {
+        byte[] bytes = new byte[32];
+        using (RandomNumberGenerator rng = RandomNumberGenerator.Create()) rng.GetBytes(bytes);
+        return Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+    }
+    private static void CleanVideoAuth()
+    {
+        DateTime now = DateTime.UtcNow;
+        List<string> old = new List<string>();
+        foreach (KeyValuePair<string, VideoAuthEntry> p in VideoTickets)
+            if (p.Value.Expires <= now) old.Add(p.Key);
+        foreach (string k in old) VideoTickets.Remove(k);
+        old.Clear();
+        foreach (KeyValuePair<string, VideoAuthEntry> p in VideoSessions)
+            if (p.Value.Expires <= now) old.Add(p.Key);
+        foreach (string k in old) VideoSessions.Remove(k);
+    }
+    private static string CreateVideoTicket(string ip)
+    {
+        lock (VideoAuthLock)
+        {
+            CleanVideoAuth();
+            if (VideoTickets.Count >= 128 || VideoSessions.Count >= 128)
+                throw new IOException("Too many video sessions");
+            string token = RandomVideoToken();
+            VideoTickets[token] = new VideoAuthEntry { Ip = ip, Expires = DateTime.UtcNow.AddSeconds(60) };
+            return token;
+        }
+    }
+    private static string RedeemVideoTicket(string token, string ip)
+    {
+        if (string.IsNullOrEmpty(token)) return null;
+        lock (VideoAuthLock)
+        {
+            CleanVideoAuth();
+            VideoAuthEntry entry;
+            if (!VideoTickets.TryGetValue(token, out entry) || entry.Ip != ip) return null;
+            VideoTickets.Remove(token);
+            string session = RandomVideoToken();
+            VideoSessions[session] = new VideoAuthEntry { Ip = ip, Expires = DateTime.UtcNow.AddHours(8) };
+            return session;
+        }
+    }
+    private static bool CheckVideoSession(string headers, string ip)
+    {
+        Match cookie = Regex.Match(headers, @"^Cookie:\s*(.+?)\r?$", RegexOptions.Multiline | RegexOptions.IgnoreCase);
+        if (!cookie.Success) return false;
+        Match token = Regex.Match(cookie.Groups[1].Value, @"(?:^|;\s*)WebVncVideo=([A-Za-z0-9_-]{43})(?:;|$)");
+        if (!token.Success) return false;
+        lock (VideoAuthLock)
+        {
+            VideoAuthEntry entry;
+            return VideoSessions.TryGetValue(token.Groups[1].Value, out entry) &&
+                entry.Ip == ip && entry.Expires > DateTime.UtcNow;
+        }
+    }
+    private static void SendVideoPage(Stream stream, string session)
+    {
+        byte[] body = Encoding.UTF8.GetBytes(GetVideoHtmlPage());
+        string headers = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n" +
+            "Content-Length: " + body.Length + "\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n" +
+            "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\n" +
+            "Set-Cookie: WebVncVideo=" + session + "; Path=/video; Max-Age=28800; Secure; HttpOnly; SameSite=Strict\r\n" +
+            "Connection: close\r\n\r\n";
+        byte[] hb = Encoding.ASCII.GetBytes(headers);
+        stream.Write(hb, 0, hb.Length);
+        stream.Write(body, 0, body.Length);
+    }
+    private static bool IsVideoFile(string path)
+    {
+        switch (Path.GetExtension(path).ToLowerInvariant())
+        {
+            case ".mp4": case ".m4v": case ".mov": case ".webm":
+            case ".mkv": case ".avi": case ".ogv": return true;
+            default: return false;
+        }
+    }
+    private static string VideoMime(string path)
+    {
+        switch (Path.GetExtension(path).ToLowerInvariant())
+        {
+            case ".mp4": case ".m4v": return "video/mp4";
+            case ".mov": return "video/quicktime";
+            case ".webm": return "video/webm";
+            case ".ogv": return "video/ogg";
+            case ".mkv": return "video/x-matroska";
+            case ".avi": return "video/x-msvideo";
+            default: return "application/octet-stream";
+        }
+    }
+    private static void SendVideoRangeError(Stream stream, long length)
+    {
+        string h = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */" + length +
+            "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        byte[] b = Encoding.ASCII.GetBytes(h);
+        stream.Write(b, 0, b.Length);
+    }
+    private static void HandleVideoStream(Stream stream, string headers, string raw)
+    {
+        try
+        {
+            string path = ManagerPath(raw, false);
+            if (!IsVideoFile(path)) { SendHttpText(stream, 400, "Not a supported video file extension"); return; }
+            using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            {
+                long size = fs.Length, start = 0, end = size - 1;
+                Match range = Regex.Match(headers, @"^Range:\s*(.+?)\r?$", RegexOptions.Multiline | RegexOptions.IgnoreCase);
+                bool partial = range.Success;
+                if (partial)
+                {
+                    Match r = Regex.Match(range.Groups[1].Value.Trim(), @"^bytes=(\d*)-(\d*)$");
+                    long a, b;
+                    if (!r.Success || (r.Groups[1].Length == 0 && r.Groups[2].Length == 0))
+                    { SendVideoRangeError(stream, size); return; }
+                    if (r.Groups[1].Length == 0)
+                    {
+                        if (!long.TryParse(r.Groups[2].Value, out b) || b <= 0)
+                        { SendVideoRangeError(stream, size); return; }
+                        start = Math.Max(0, size - b);
+                    }
+                    else
+                    {
+                        if (!long.TryParse(r.Groups[1].Value, out a))
+                        { SendVideoRangeError(stream, size); return; }
+                        start = a;
+                        if (r.Groups[2].Length > 0)
+                        {
+                            if (!long.TryParse(r.Groups[2].Value, out b) || b < start)
+                            { SendVideoRangeError(stream, size); return; }
+                            end = Math.Min(end, b);
+                        }
+                    }
+                }
+                if (size == 0 || start >= size) { SendVideoRangeError(stream, size); return; }
+                long remaining = end - start + 1;
+                string h = (partial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n") +
+                    "Content-Type: " + VideoMime(path) + "\r\nAccept-Ranges: bytes\r\n" +
+                    "Content-Length: " + remaining + "\r\n" +
+                    (partial ? "Content-Range: bytes " + start + "-" + end + "/" + size + "\r\n" : "") +
+                    "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n";
+                byte[] hb = Encoding.ASCII.GetBytes(h);
+                stream.Write(hb, 0, hb.Length);
+                fs.Position = start;
+                byte[] buffer = new byte[65536];
+                while (remaining > 0)
+                {
+                    int n = fs.Read(buffer, 0, (int)Math.Min(buffer.Length, remaining));
+                    if (n <= 0) break;
+                    stream.Write(buffer, 0, n);
+                    remaining -= n;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Log("Video stream: " + ex.Message);
+            try { SendHttpText(stream, 400, "Video stream failed"); } catch { }
+        }
+    }
+    private static string GetVideoHtmlPage()
+    {
+        return @"<!doctype html>
+<html lang=""en""><head><meta charset=""utf-8""><meta name=""viewport"" content=""width=device-width,initial-scale=1""><meta name=""referrer"" content=""no-referrer""><title>WebVNC Video Player</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#151515;color:#eee;font:14px system-ui,sans-serif}header{padding:12px;background:#242424;display:flex;gap:10px;align-items:center}button,input{font:inherit}button{padding:7px 11px;background:#345d85;border:0;border-radius:4px;color:white;cursor:pointer}button:hover{background:#487eae}main{display:grid;grid-template-columns:minmax(240px,320px) minmax(0,1fr);height:calc(100vh - 56px)}aside{border-right:1px solid #444;padding:12px;overflow:auto}#path{overflow-wrap:anywhere;color:#9ac7ff;margin:12px 0}#items button{display:block;text-align:left;width:100%;margin:3px 0;background:#292929;overflow-wrap:anywhere}#items button:hover{background:#404040}.videoRow{display:flex!important;align-items:center;gap:9px}.videoRow img{width:112px;height:63px;object-fit:contain;background:#111;flex:none}.videoInfo{min-width:0}.videoMeta{font-size:11px;color:#bbb;margin-top:3px}.videoName{overflow-wrap:anywhere}#filter{width:100%;padding:7px;background:#292929;color:white;border:1px solid #666}section{padding:14px;min-width:0;display:flex;flex-direction:column;gap:10px}video{width:100%;max-height:calc(100vh - 165px);background:black}#status{color:#9ac7ff;overflow-wrap:anywhere}#title{font-weight:600;overflow-wrap:anywhere}@media(max-width:650px){main{display:flex;flex-direction:column;height:auto}aside{max-height:38vh;border-right:0;border-bottom:1px solid #444}video{max-height:50vh}}
+</style></head><body><header><strong>WebVNC Video Player</strong><span id=""status"" role=""status"">Ready</span></header>
+<main><aside><div><button id=""drives"">Drives</button> <button id=""up"">Up</button> <button id=""refresh"">Refresh</button></div><div id=""path"">Host drives</div><label style=""display:block;margin:8px 0""><input id=""thumbToggle"" type=""checkbox""> Generate thumbnails (slow, default OFF)</label><input id=""filter"" type=""search"" placeholder=""Filter videos and folders""><div id=""items""></div></aside>
+<section><div id=""title"">Choose a video from the host</div><video id=""player"" controls playsinline preload=""metadata""></video><div>Video is streamed in its original format. H.265, MKV and AVI playback depend on browser support.</div></section></main>
+<script>
+(function(){
+'use strict';
+const el=id=>document.getElementById(id), video=el('player');
+let current='',parent=null,entries=[],thumbGeneration=0,thumbQueue=[],thumbBusy=false,thumbSeen=new Set();
+const thumbObserver=new IntersectionObserver(items=>{for(const item of items){if(item.isIntersecting){thumbObserver.unobserve(item.target);queueThumb(item.target);}}},{root:null,rootMargin:'80px'});
+function status(s){el('status').textContent=s;}
+function allowed(name){return /\.(mp4|m4v|mov|webm|mkv|avi|ogv)$/i.test(name);}
+async function browse(path){status('Loading...');try{
+ const r=await fetch('/video/list?path='+encodeURIComponent(path||''),{cache:'no-store'});
+ if(!r.ok)throw Error('HTTP '+r.status+' '+await r.text());
+ const d=await r.json();current=d.path||'';parent=d.parent;entries=d.items||[];
+ el('path').textContent=current||'Host drives';render();status('Ready');
+}catch(e){status('Browse failed: '+e.message);}}
+function sizeText(n){if(!Number.isFinite(n)||n<0)return '?';const units=['B','KB','MB','GB','TB'];let i=0;while(n>=1024&&i<units.length-1){n/=1024;i++;}return n.toFixed(i===0?0:1)+' '+units[i];}
+function render(){thumbGeneration++;thumbQueue=[];thumbSeen.clear();const list=el('items');list.textContent='';const term=el('filter').value.toLowerCase();
+ for(const f of entries){if(!f.dir&&!allowed(f.name))continue;if(!f.name.toLowerCase().includes(term))continue;
+ const b=document.createElement('button');b.type='button';b.className='videoRow';
+ if(f.dir){b.textContent='[Folder] '+f.name;b.onclick=()=>browse(f.path);}
+ else {const info=document.createElement('span');info.className='videoInfo';
+ const name=document.createElement('span');name.className='videoName';name.textContent=f.name;
+ const meta=document.createElement('div');meta.className='videoMeta';meta.textContent=sizeText(Number(f.size))+' | '+(f.mtime||'Unknown date');
+ info.append(name,meta);b.appendChild(info);b.onclick=()=>play(f.path,f.name);
+ if(el('thumbToggle').checked){b.dataset.videoPath=f.path;thumbObserver.observe(b);}}
+ list.appendChild(b);}}
+function queueThumb(row){if(!el('thumbToggle').checked||!row.isConnected)return;
+ const path=row.dataset.videoPath;if(!path||thumbSeen.has(path))return;
+ thumbSeen.add(path);thumbQueue.push({row,path,generation:thumbGeneration});pumpThumbs();}
+async function pumpThumbs(){if(thumbBusy)return;thumbBusy=true;
+ try{while(thumbQueue.length&&el('thumbToggle').checked){const job=thumbQueue.shift();
+ if(job.generation!==thumbGeneration||!job.row.isConnected)continue;
+ try{const data=await makeThumb(job.path,job.generation);
+ if(data&&job.generation===thumbGeneration&&job.row.isConnected&&el('thumbToggle').checked){
+ const img=document.createElement('img');img.src=data;img.alt='Video thumbnail';img.loading='lazy';job.row.insertBefore(img,job.row.firstChild);}}
+ catch(e){} }}finally{thumbBusy=false;}}
+function makeThumb(path,generation){return new Promise(resolve=>{
+ const v=document.createElement('video');v.preload='metadata';v.muted=true;v.playsInline=true;
+ let finished=false;const timer=setTimeout(()=>done(null),6000);
+ function done(data){if(finished)return;finished=true;clearTimeout(timer);v.pause();v.removeAttribute('src');v.load();resolve(data);}
+ function capture(){if(generation!==thumbGeneration)return done(null);
+ try{if(!v.videoWidth||!v.videoHeight)return done(null);
+ const c=document.createElement('canvas');c.width=112;c.height=63;
+ const ctx=c.getContext('2d');ctx.fillStyle='#111';ctx.fillRect(0,0,112,63);
+ const scale=Math.min(112/v.videoWidth,63/v.videoHeight),w=v.videoWidth*scale,h=v.videoHeight*scale;
+ ctx.drawImage(v,(112-w)/2,(63-h)/2,w,h);done(c.toDataURL('image/jpeg',0.65));}catch(e){done(null);}}
+ v.addEventListener('loadedmetadata',()=>{if(generation!==thumbGeneration)return done(null);
+ const t=Number.isFinite(v.duration)&&v.duration>1?Math.min(2,v.duration/4):0;
+ if(t>0){try{v.currentTime=t;}catch(e){done(null);}}else capture();});
+ v.addEventListener('seeked',capture);v.addEventListener('error',()=>done(null));
+ v.src='/video/stream?path='+encodeURIComponent(path);v.load();
+ });}
+ el('thumbToggle').addEventListener('change',()=>{render();status(el('thumbToggle').checked?'Thumbnails ON: browser will read video data; this may use bandwidth.':'Thumbnails OFF');});
+function play(path,name){video.pause();video.removeAttribute('src');video.load();
+ video.src='/video/stream?path='+encodeURIComponent(path);el('title').textContent=name;
+ status('Loading '+name+'...');video.load();video.play().catch(()=>{status('Press Play. If playback fails, the browser may not support this format/codec.');});}
+video.addEventListener('playing',()=>status('Playing'));
+video.addEventListener('error',()=>status('Cannot play this file. Check browser codec/container support or session expiry.'));
+el('filter').addEventListener('input',render);
+el('drives').onclick=()=>browse('');el('up').onclick=()=>browse(parent||'');el('refresh').onclick=()=>browse(current);
+// Remove the one-use ticket from browser history after the page loads.
+try{history.replaceState(null,'','/video/player');}catch(e){}
+browse('');
+})();
+</script></body></html>";
     }
 
     static bool CheckHttpAuth(string headerText, string ipKey)
@@ -3806,6 +4072,7 @@ private static bool IsExtendedVirtualKey(byte vk)
   <button id=""btnSendClip"" class=""sec"" disabled title=""Send browser clipboard text or image to PC"">Send Clip to PC</button>
   <button id=""btnGetClip"" class=""sec"" disabled title=""Pull PC clipboard text or image to browser"">Get PC Clip</button>
     <button id=""btnFiles"" class=""sec"">Files</button>
+    <button id=""btnVideo"" class=""sec"" type=""button"">Video Player</button>
     <div id=""settingsWrap"">
       <button id=""btnSettings"" class=""sec"" type=""button"" aria-expanded=""false"" aria-controls=""settingsPanel"">&#9881; Settings</button>
       <div id=""settingsPanel"" role=""group"" aria-label=""Connection settings"">
@@ -4140,6 +4407,17 @@ private static bool IsExtendedVirtualKey(byte vk)
     btnScale.textContent = fitMode ? 'Scale: Fit' : 'Scale: 1:1';
   };
 
+    document.getElementById('btnVideo').onclick = async () => {
+      // Open immediately on the user gesture, avoiding popup blockers.
+      const tab = window.open('about:blank', '_blank');
+      if (!tab) { statusEl.textContent = 'Allow popups to open the video player'; return; }
+      try {
+        const response = await fetch('/video/launch', {headers:authHeaders(), cache:'no-store'});
+        if (!response.ok) throw new Error('Video login failed (HTTP ' + response.status + ')');
+        const ticket = await response.text();
+        tab.location.replace('/video/player?ticket=' + encodeURIComponent(ticket));
+      } catch (e) { try { tab.close(); } catch (_) {} statusEl.textContent = e.message; }
+    };
   btnFiles.onclick = () => {
     fileDrawer.classList.toggle('open');
     if (fileDrawer.classList.contains('open')) refreshFiles();
